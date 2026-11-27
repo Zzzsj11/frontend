@@ -60,6 +60,7 @@ const billingLabel = (value: string) =>
     unpriced: '缺少价格',
     no_usage: '无供应商用量',
     pending: '待平台结算',
+    expired: '结算已过期',
   })[value] || value
 
 let queryVersion = 0
@@ -174,6 +175,7 @@ onMounted(load)
         <option value="priced">已计费</option>
         <option value="excluded">渠道暂不计费</option>
         <option value="unpriced">缺少价格</option>
+        <option value="expired">结算已过期</option>
         <option value="pending">待平台结算</option>
         <option value="no_usage">无供应商用量</option>
       </BaseSelect>
@@ -274,7 +276,12 @@ onMounted(load)
               {{ usage(item.usageQuantity, item.usageUnit) }}<small>{{ item.rateLabel }}</small>
             </td>
             <td class="amount">
-              {{ item.billingStatus === 'pending' ? '待结算' : compactMoney(item.amount)
+              {{
+                item.billingStatus === 'expired'
+                  ? '金额待核实'
+                  : item.billingStatus === 'pending'
+                    ? '待结算'
+                    : compactMoney(item.amount)
               }}<small>{{ perSecondJiao(item.amount, item.durationSeconds) }}</small>
             </td>
             <td><button class="action" @click="openDetail(item.id)">详情</button></td>

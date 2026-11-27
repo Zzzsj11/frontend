@@ -178,7 +178,7 @@ async def reconcile_video_job(
             amount = _decimal(bill["cny"]) if bill.get("cny") is not None else quantity / Decimal("100")
         else:
             # 预占和待核账不代表免费；仅平台终态结算能记为费用。
-            billing_status = "pending"
+            billing_status = "expired" if bill.get("status") == "expired" else "pending"
     elif is_runninghub:
         billing_status = "excluded"
         usage_type = "runninghub_coins"
@@ -292,6 +292,7 @@ async def reconcile_video_billing(
         "failed": 0,
         "excluded": 0,
         "unpriced": 0,
+        "expired": 0,
         "noUsage": 0,
         "lastJobId": selected_ids[-1] if selected_ids else after_id,
     }
@@ -309,21 +310,22 @@ async def reconcile_video_billing(
         counts["processed"] = int(counts["processed"]) + 1
         if record.is_failed:
             counts["failed"] = int(counts["failed"]) + 1
-        key = {"priced": "priced", "excluded": "excluded", "unpriced": "unpriced", "pending": "unpriced", "no_usage": "noUsage"}[record.billing_status]
+        key = {"priced": "priced", "excluded": "excluded", "unpriced": "unpriced", "pending": "unpriced", "expired": "expired", "no_usage": "noUsage"}[record.billing_status]
         counts[key] = int(counts[key]) + 1
     await db.flush()
     return counts
 
 
 async def apply_platform_video_bill(db, job_id, task_id, data):
-    """Merge a final bill for an existing platform job without touching media."""
+    """Merge an expired or final settlement for an existing platform job without touching media."""
     from .image_billing import settled
     from .jobs import record_media_usage
 
     if not task_id or data.get("id") != task_id:
         return "skipped"
     bill = data.get("billing") or (data.get("usage") or {}).get("platformBilling")
-    if not settled(bill, allow_refund=True):
+    expired = isinstance(bill, dict) and bill.get("status") == "expired"
+    if not expired and not settled(bill, allow_refund=True):
         return "pending"
     job = await db.scalar(
         select(GenerationJobModel)
@@ -343,6 +345,8 @@ async def apply_platform_video_bill(db, job_id, task_id, data):
     result = job.result or {}
     usage = result.get("usage") or {}
     previous = usage.get("platformBilling") or ((job.request or {}).get("_providerTerminalResponse") or {}).get("billing") or {}
+    if expired and (previous.get("status") == "expired" or settled(previous, allow_refund=True)):
+        return "unchanged"
     if settled(previous, allow_refund=True):
         revision = bill.get("revision_at")
         last_revision = previous.get("revision_at")
@@ -397,7 +401,7 @@ async def poll_pending_video_bills():
                         g.status == "succeeded",
                         g.deleted_at.is_(None),
                         g.provider_task_id.is_not(None),
-                        VideoBillingRecordModel.billing_status == "pending",
+                        VideoBillingRecordModel.billing_status.in_(("pending", "expired")),
                         or_(g.reconciliation_next_at.is_(None), g.reconciliation_next_at <= now),
                     )
                     .order_by(g.reconciliation_next_at.asc().nullsfirst(), g.id)
@@ -445,7 +449,7 @@ async def run_video_billing_reconciliation(job) -> dict[str, Any]:
     batch_size = 50
     refreshed = deferred = 0
     cursor = ""
-    totals = {"processed": 0, "priced": 0, "failed": 0, "excluded": 0, "unpriced": 0, "noUsage": 0}
+    totals = {"processed": 0, "priced": 0, "failed": 0, "excluded": 0, "unpriced": 0, "expired": 0, "noUsage": 0}
     async with session_factory() as session:
         total = int(
             await session.scalar(

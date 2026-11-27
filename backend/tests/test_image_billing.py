@@ -35,9 +35,10 @@ def test_pending_then_settled_image_is_charged_once_to_original_owner(client, mo
     asyncio.run(seed())
     bill = {"status": "settled", "points": "10.500000"}
     pending = {"id": tid, "billing": {"status": "pending", "points": None}}
+    expired = {"id": tid, "billing": {"status": "expired", "points": None, "reserved_points": "0"}}
     final = {"id": tid, "billing": bill}
-    monkeypatch.setattr(image_billing, "query_task", AsyncMock(side_effect=[pending, final, final]))
-    for expected in ["pending", "billing_refreshed", "billing_refreshed"]:
+    monkeypatch.setattr(image_billing, "query_task", AsyncMock(side_effect=[pending, expired, expired, final, expired, final]))
+    for expected in ["pending", "billing_refreshed", "unchanged", "billing_refreshed", "unchanged", "billing_refreshed"]:
         response = client.post(f"/api/admin/jobs/{jid}/sync")
         assert response.json().get("action") == expected, response.text
     records = client.get("/api/admin/image-billing?username=admin&origin=agent_test").json()

@@ -540,6 +540,7 @@ async def test_batch_snapshot_protection_uses_only_bulk_queries(billing_db, monk
     [
         ({"status": "settled", "points": "201.073700", "cny": "2.010737"}, "priced", "201.073700", "2.010737"),
         ({"status": "refunded", "points": "0", "cny": "0"}, "priced", "0", "0"),
+        ({"status": "expired", "points": None, "reserved_points": "0"}, "expired", "0", "0"),
         ({"status": "pending_reconciliation", "points": None, "reserved_points": "200"}, "pending", "0", "0"),
     ],
 )
@@ -624,6 +625,9 @@ def test_admin_sync_refreshes_settlement_without_resubmitting_or_duplicating_usa
     asyncio.run(check())
     provider.return_value["usage"] = {"platformBilling": {"status": "pending_reconciliation", "points": None}}
     assert client.post(f"/api/admin/jobs/{job_id}/sync").json()["action"] == "pending"
+    asyncio.run(check())
+    provider.return_value["usage"] = {"platformBilling": {"status": "expired", "points": None, "revision_at": "2099-01-01"}}
+    assert client.post(f"/api/admin/jobs/{job_id}/sync").json()["action"] == "unchanged"
     asyncio.run(check())
     provider.return_value["id"] = "different-platform-job"
     assert client.post(f"/api/admin/jobs/{job_id}/sync").status_code == 502

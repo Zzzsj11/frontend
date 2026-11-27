@@ -658,7 +658,7 @@ async def image_billing(user: CurrentUser, db: AsyncSession = Db, username: str 
         q = q.where(TokenUsageModel.generation_origin == origin)
     rows = (await db.execute(q.order_by(TokenUsageModel.created_at.desc(), TokenUsageModel.id).offset(offset).limit(limit))).all()
     return [
-        dict(username=name, jobId=job, model=model, agentName=agent, agentRunId=run, origin=source, points=points if status == "settled" else None)
+        dict(username=name, jobId=job, model=model, agentName=agent, agentRunId=run, origin=source, billingStatus=status, points=points if status == "settled" else None)
         for name, job, model, agent, run, source, status, points in rows
     ]
 
@@ -695,6 +695,8 @@ def _video_rate_json(record: VideoBillingRecordModel) -> dict:
     unit_label = "积分" if record.usage_type == "platform_points" else "100万 Token" if record.usage_type == "completion_tokens" else "秒"
     if record.billing_status == "pending":
         rate_label = "待平台结算，预占不是扣费"
+    elif record.billing_status == "expired":
+        rate_label = "结算已过期，预占已释放，金额待核实"
     elif not unit_price:
         rate_label = "暂不计费"
     elif discount_label:

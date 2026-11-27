@@ -98,7 +98,7 @@ test('administrator can inspect dashboard, models, errors and audit logs', async
     for (const record of records) {
       expect(record.provider).toBe('all-in-one')
       expect(record.usageUnit).toBe('积分')
-      expect(['priced', 'pending']).toContain(record.billingStatus)
+      expect(['priced', 'pending', 'expired']).toContain(record.billingStatus)
     }
     await expect(page.locator('.billing-panel tbody tr')).toHaveCount(12)
     await page.screenshot({

@@ -196,6 +196,11 @@ def test_optional_video_context_and_agent_costs_survive_recovery(client, recover
 @pytest.mark.parametrize("billing_status,points", [("settled", "1.75"), ("refunded", "0")])
 def test_confirmed_platform_failure_ends_reconciliation_and_retains_charge(client, recovery, billing_status, points):
     module, jid, _, query, store = recovery
+    query.return_value = {"id": "original-id", "status": "FAILED", "billing": {"status": "expired", "points": None}}
+    assert asyncio.run(module.reconcile_one(jid))["action"] == "waiting"
+    assert client.post("/api/generations/status", json={"ids": [jid]}).json()[0]["retryAllowed"] is False
+    with sqlite3.connect(TEST_DB) as db:
+        assert db.execute("SELECT billing_status FROM video_billing_records WHERE generation_job_id=?", (jid,)).fetchone() == ("expired",)
     bill = {"status": billing_status, "points": points}
     query.return_value = {"id": "original-id", "status": "FAILED", "billing": bill, "usage": {"platformBilling": bill}}
     assert asyncio.run(module.reconcile_one(jid))["action"] == "failed"

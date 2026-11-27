@@ -98,6 +98,16 @@ async def recover(job):
             result = await store_provider_result(job, data)
             await jobs.finalize_success(job, result)
             return {"action": "recovered", "providerStatus": status}
+        bill = data.get("billing") or (data.get("usage") or {}).get("platformBilling") or {}
+        if bill.get("status") == "expired":
+            from .video_billing import apply_platform_video_bill
+
+            async with session_factory() as db:
+                model = await db.get(GenerationJobModel, job.id, with_for_update=True)
+                if not model or model.worker_id != job.worker_id or model.deleted_at or model.status != "failed":
+                    raise JobExpiredError("核对任务已结束")
+                await apply_platform_video_bill(db, job.id, job.provider_task_id, data)
+                await db.commit()
         if status in {"FAILED", "CANCELLED", "CANCELED"}:
             from .all_in_one import confirmed_failure
             from .video_billing import apply_platform_video_bill

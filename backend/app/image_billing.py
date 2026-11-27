@@ -43,7 +43,8 @@ async def refresh_image_bill(db, job):
     with attribution_context(job.generation_origin, job.agent_name, job.agent_run_id, job.test_run_id):
         data = await query_task("image", task_id, user_id=job.user_id)
     bill = data.get("billing")
-    if data.get("id") != task_id or not settled(bill):
+    expired = isinstance(bill, dict) and bill.get("status") == "expired"
+    if data.get("id") != task_id or not (expired or settled(bill)):
         return "pending"
     # Re-check identity under lock. Manual sync and the worker may arrive together.
     job = await db.scalar(select(Job).where(Job.id == job.id, Job.provider_task_id == task_id, *eligible()).with_for_update().execution_options(populate_existing=True))
@@ -51,13 +52,19 @@ async def refresh_image_bill(db, job):
         return "skipped"
     result = job.result or {}
     usage = {**(result.get("usage") or {}), "platformBilling": bill}
-    job.result = {**result, "usage": usage}
     record = await db.scalar(
         select(Usage)
         .where(Usage.generation_job_id == job.id, Usage.user_id == job.user_id, Usage.operation == "generation_image", Usage.deleted_at.is_(None))
         .order_by(Usage.created_at.desc())
         .limit(1)
     )
+    if expired:
+        existing = [(result.get("usage") or {}).get("platformBilling"), (record.raw_usage or {}).get("platformBilling") if record else None]
+        if any(settled(prior, allow_refund=True) for prior in existing):
+            return "unchanged"
+        if all(isinstance(prior, dict) and prior.get("status") == "expired" for prior in existing):
+            return "unchanged"
+    job.result = {**result, "usage": usage}
     if record:
         record.raw_usage = {**(record.raw_usage or {}), "platformBilling": bill}
     else:
