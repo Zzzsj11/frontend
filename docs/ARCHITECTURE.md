@@ -23,7 +23,7 @@ all in one 视频工单从项目创建起允许最多 2 小时的排队、生成
 
 ASS 与定制通用分镜默认使用 `OUTLINE_PROTOCOL_VERSION=v2` 的紧凑大纲协议。定制通用一次输出全片导演决策骨架；ASS 固定为一次大场景规划加一次全曲镜头骨架，不再按大场景并行重复提交人物长描述。后续逐镜提示词仍消费兼容的标准大纲字段，因此无需改动下游图片、视频和导出链路。紧急回滚可将该变量设为 `v1`，恢复旧提示词和旧调用编排。
 
-Chat对话、媒体生成、素材导出、ASS/通用大纲、逐镜提示词和ASS场景段重试支持两种执行模式：默认 `inline` 保持本地单进程行为；服务器设置 `JOB_EXECUTION_MODE=worker` 后，API只在同一事务中写领域状态和 `generation_jobs`，`worker-chat`、`worker-image`、`worker-media`（其他视频）、`worker-wan`、`worker-seedance`、`worker-export` 与 `worker-storyboard` 使用 PostgreSQL `FOR UPDATE SKIP LOCKED` 领取。图片和视频使用独立执行池，避免长视频轮询占满图片槽；图片进程默认 32 并发。分镜工单的完整人物、上下文、大纲和重试快照保存在 `generation_jobs.request`，进度与心跳同时落PostgreSQL；Worker中断后最多自动重放3次。Redis承担低延迟 Worker 唤醒、Chat跨进程取消、热状态与事件，短暂不可用不会丢失数据库工单。PostgreSQL 环境按模型的 `executionPool/executionConcurrency` 在受理事务内获取模型池锁、统计运行工单并领取工单。Redis 断连或清空不改变已占用的容量。SQLite 验收模式保留 Redis 租约。新视频生成全部使用 all in one，按模型拆分执行池；旧供应商适配保留用于历史查询。人物图按原始 OSS 或历史 TOS 地址提供给平台。各 H3 通道共享提示词编译与参考素材约束，但分别适配创建、查询、恢复和结果解析协议。顶部余额接口查询当前环境的平台积分；历史费用预检按原模型 `billing` 规则解释。模型选项的维护与验收见[模型偏好](GENERATION-PREFERENCES.md)。
+Chat对话、媒体生成、素材导出、ASS/通用大纲、逐镜提示词和ASS场景段重试支持两种执行模式：默认 `inline` 保持本地单进程行为；服务器设置 `JOB_EXECUTION_MODE=worker` 后，API只在同一事务中写领域状态和 `generation_jobs`，`worker-chat`、`worker-image`、`worker-media`（其他视频）、`worker-wan`、`worker-seedance`、`worker-export`（素材 ZIP）、`worker-render`（成片）与 `worker-storyboard` 使用 PostgreSQL `FOR UPDATE SKIP LOCKED` 领取。图片和视频使用独立执行池，避免长视频轮询占满图片槽；图片进程默认 32 并发。分镜工单的完整人物、上下文、大纲和重试快照保存在 `generation_jobs.request`，进度与心跳同时落PostgreSQL；Worker中断后最多自动重放3次。Redis承担低延迟 Worker 唤醒、Chat跨进程取消、热状态与事件，短暂不可用不会丢失数据库工单。PostgreSQL 环境按模型的 `executionPool/executionConcurrency` 在受理事务内获取模型池锁、统计运行工单并领取工单。Redis 断连或清空不改变已占用的容量。SQLite 验收模式保留 Redis 租约。新视频生成全部使用 all in one，按模型拆分执行池；旧供应商适配保留用于历史查询。人物图按原始 OSS 或历史 TOS 地址提供给平台。各 H3 通道共享提示词编译与参考素材约束，但分别适配创建、查询、恢复和结果解析协议。顶部余额接口查询当前环境的平台积分；历史费用预检按原模型 `billing` 规则解释。模型选项的维护与验收见[模型偏好](GENERATION-PREFERENCES.md)。
 
 余额展示查询使用 60 秒服务端缓存，前端仅在页面可见时每 5 分钟按需刷新；用户手动点击可请求实时刷新，但服务端会合并 5 秒内的并发强刷。生成确认弹窗读取短时缓存，真正提交时仅对任务涉及的渠道执行最终余额校验，因此降频不削弱任务提交卡口。
 
@@ -49,7 +49,7 @@ ASS 大纲采用三层提示词结构：系统安全与技术约束、歌曲级�
 
 ASS 子项目关联歌曲音频后，可通过 `/api/tasks/{id}/video-exports` 异步合并成片。`material_exports.export_kind` 区分素材 ZIP 与成片 MP4，各自保留最新记录，使用相同的查询/SSE 协议；成片受理时在同一事务保存输入快照与 `mv_export` 工单，同用户行锁防止重复受理。复制的 ASS 子项目只允许从同项目、未删除的源任务解析原始字幕，不直接信任复制配置中的 URL。
 
-`worker-export` 同时领取 `export,mv_export`，成片使用独立 `mv-final-render` 执行池（全局 1 并发，编码 4 线程、下载 4 并发）。输入仅使用选中的当前视频，按 ASS 分镜起点拼接，末尾以歌曲结束时间截断；不足时允许最多 1.5 倍时长伸展，超出则提示对应镜头。音频偏移同步移动歌曲和字幕，预览静音/隐藏不影响成片。原 ASS 的歌词和逐字时序保留，统一中文字体及黄色/白色高亮。输出 H.264/AAC MP4、封面、缩略图均进入同环境 OSS 的用户目录。此流程不调用生成模型、不新增模型费用。
+`worker-export` 仅领取 `export`。独立容器 `worker-render` 仅领取 `mv_export`，成片使用 `mv-final-render` 执行池（全局 1 并发，编码 4 线程、下载 4 并发）。输入仅使用选中的当前视频，按 ASS 分镜起点拼接，末尾以歌曲结束时间截断；不足时允许最多 1.5 倍时长伸展，超出则提示对应镜头。音频偏移同步移动歌曲和字幕，预览静音/隐藏不影响成片。原 ASS 的歌词和逐字时序保留，统一中文字体及黄色/白色高亮。输出 H.264/AAC MP4、封面、缩略图均进入同环境 OSS 的用户目录。此流程不调用生成模型、不新增模型费用。
 
 成片进度阶段为准备/下载（0–25）、媒体检查与合成（26–85）、全片解码校验（85–90）、上传（90–98）、封面保存（99）、成功（100）；编码进度来自 FFmpeg 输出时长，上传来自实际字节回调。完成前不显示 100%。浏览器断线自动重连并用 GET 轮询兜底，刷新通过任务列表恢复。Worker 失租最多自动重放到第 3 次，终态失败同步回写导出记录；单次处理超时会终止 FFmpeg 子进程，临时目录随任务清理。
 

@@ -54,7 +54,7 @@ case "$*" in
   *"ps --format json"*) echo '{"Health":"healthy"}' ;;
   *"ps --status running -q frontend"*) [ "$EXISTING" = 0 ] || echo old-frontend ;;
   *"redis-cli ping"*) echo PONG ;;
-  *"config --format json"*) echo '{"services":{"backend":{"environment":{"JOB_EXECUTION_MODE":"inline"}}}}' ;;
+  *"config --format json"*) printf '{"services":{"backend":{"environment":{"JOB_EXECUTION_MODE":"%s"}}}}\\n' "${TEST_EXECUTION_MODE:-inline}" ;;
   *"port frontend 80"*) echo '0.0.0.0:5173' ;;
   *"--entrypoint python"*)
       [ "$FAILURE" != preflight ] || exit 12
@@ -157,6 +157,27 @@ def test_rollback_uses_last_successful_atomic_record(tmp_path, deployment):
     entry = json.loads(info.read_text())
     assert (entry["version"], entry["previous"]) == ("A", "B")
     assert "docker-compose.rollback.yml" in Path(deployment["CALLS"]).read_text()
+
+
+def test_worker_deploy_and_rollback_drain_export_workers_in_order(tmp_path, deployment):
+    env = {**deployment, "TEST_EXECUTION_MODE": "worker"}
+    calls = Path(env["CALLS"])
+    info = tmp_path / ".deployment/info.json"
+    assert deploy(tmp_path, env, "A").returncode == 0
+    calls.write_text("")
+    result = deploy(tmp_path, env, "B")
+    assert result.returncode == 0, result.stderr
+    events = calls.read_text()
+    assert events.index("--force-recreate worker-export") < events.index("--force-recreate worker-render")
+    assert json.loads(info.read_text())["splitExportWorkers"] is True
+    calls.write_text("")
+    result = deploy(tmp_path, env, "--previous", script="rollback.sh")
+    assert result.returncode == 0, result.stderr
+    events = calls.read_text()
+    stopped = next(line for line in events.splitlines() if " stop " in line and "worker-render" in line)
+    assert events.index(stopped) < events.index("--force-recreate worker-export")
+    assert "--force-recreate worker-render" not in events
+    assert json.loads(info.read_text())["splitExportWorkers"] is False
 
 
 def test_previous_empty_is_authoritative_and_legacy_upgrade_keeps_pointer(tmp_path, deployment):

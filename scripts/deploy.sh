@@ -167,9 +167,9 @@ if [[ "$execution_mode" == "worker" ]]; then
 # 比缩短发布耗时更重要；该类排空期间新任务继续安全留在 PostgreSQL 队列。
 workers=(worker-chat worker-storyboard worker-image worker-media worker-export)
 if [[ "${RUN_MIGRATIONS:-1}" == "0" ]]; then
-  "${compose[@]}" stop worker-wan worker-seedance
+  "${compose[@]}" stop worker-wan worker-seedance worker-render
 else
-  workers+=(worker-wan worker-seedance)
+  workers+=(worker-render worker-wan worker-seedance)
 fi
 for worker in "${workers[@]}"; do
   "${compose[@]}" up -d --no-deps --force-recreate "$worker"
@@ -183,7 +183,7 @@ done
 
 else
   # 显式服务名会越过 profiles；inline 模式必须停止遗留 Worker。
-  "${compose[@]}" stop worker-chat worker-storyboard worker-image worker-media worker-wan worker-seedance worker-export
+  "${compose[@]}" stop worker-chat worker-storyboard worker-image worker-media worker-wan worker-seedance worker-export worker-render
   export COMPOSE_PROFILES=""
 fi
 
@@ -215,9 +215,9 @@ if [[ "${DEPLOY_TLS:-0}" == "1" ]]; then
   mv .deployment/tls.env.tmp .deployment/tls.env
 fi
 deployed_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-python3 - "$version" "$deployed_at" "$previous" "${RUN_MIGRATIONS:-1}" > .deployment/info.json.tmp <<'PYINFO'
+python3 - "$version" "$deployed_at" "$previous" "${RUN_MIGRATIONS:-1}" "$execution_mode" > .deployment/info.json.tmp <<'PYINFO'
 import json, sys
-print(json.dumps(dict(version=sys.argv[1], deployedAt=sys.argv[2], previous=sys.argv[3], splitVideoWorkers=sys.argv[4] != "0")))
+print(json.dumps(dict(version=sys.argv[1], deployedAt=sys.argv[2], previous=sys.argv[3], splitVideoWorkers=sys.argv[4] != "0", splitExportWorkers=sys.argv[4] != "0" and sys.argv[5] == "worker")))
 PYINFO
 mv .deployment/info.json.tmp .deployment/info.json
 printf '%s\n' "$previous" > .previous-version.tmp && mv .previous-version.tmp .previous-version

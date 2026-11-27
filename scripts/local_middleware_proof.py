@@ -127,19 +127,44 @@ async def proof():
                 )
                 for i in range(12)
             )
+            db.add_all(
+                GenerationJobModel(
+                    id=f"render-{i}",
+                    kind="mv_export",
+                    user_id="local-proof-user",
+                    request={
+                        "_executionPool": "mv-final-render",
+                        "_executionConcurrency": 1,
+                    },
+                )
+                for i in range(2)
+            )
         replicas = await asyncio.gather(
             *(
-                _claim_batch(("export", "mv_export"), (), f"zip-worker-{i}", "", 20)
+                _claim_batch(("export",), (), f"zip-worker-{i}", "", 20)
                 for i in range(3)
             )
         )
         claimed_zips = [job for batch in replicas for job in batch]
-        assert len(claimed_zips) == 5
+        assert len(claimed_zips) == 5 and all(
+            job.kind == "export" for job in claimed_zips
+        )
+        render = await _claim_batch(("mv_export",), (), "render-worker", "", 5)
+        assert len(render) == 1 and render[0].kind == "mv_export"
+        assert not await _claim_batch(("mv_export",), (), "other-render-worker", "", 5)
         async with session_factory.begin() as db:
             (await db.get(GenerationJobModel, claimed_zips[0].id)).status = "succeeded"
+            for job_id in (claimed_zips[1].id, render[0].id):
+                (await db.get(GenerationJobModel, job_id)).lease_expires_at = (
+                    utcnow() - timedelta(seconds=1)
+                )
         assert len(await _claim_batch(("export",), (), "zip-refill", "", 20)) == 1
+        assert await _recover_stale(("export",), ()) == (1, 0)
+        async with session_factory() as db:
+            assert (await db.get(GenerationJobModel, render[0].id)).status == "running"
+        assert await _recover_stale(("mv_export",), ()) == (1, 0)
         print(
-            "PASS: three PostgreSQL workers share five material ZIP slots across claims and refill"
+            "PASS: independent ZIP and render claims, limits, refill and lease recovery"
         )
         # Saturate one model pool ahead of another; a lost Redis key cannot erase PG occupancy.
         async with session_factory.begin() as db:

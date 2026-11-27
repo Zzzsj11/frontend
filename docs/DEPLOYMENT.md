@@ -581,4 +581,6 @@ certbot certonly --manual --preferred-challenges http --non-interactive --agree-
 
 系统人物头像由 Alembic 修订 `0dc71af19e32` 切换。升级前须配置该环境的 OSS 写入和公网读取权限，并保留原头像的 TOS 读取能力。迁移复制内置人物原图和缩略图，验证 OSS 公网对象可读后提交地址。空库在 seed 前准备头像对象，已有库按实际头像版本复制。迁移可重试，源 TOS 对象保留。测试发布后检查系统人物 API 返回的原图和缩略图以及浏览器显示，再验收正式环境。历史生成工单、私有人物与备份均不在此迁移范围内。
 
-素材 ZIP 按用户最多等待 100 个（`EXPORT_PER_USER_QUEUE_LIMIT`），领取后释放等待名额。同子项目重复提交复用在途工单。PostgreSQL 在领取事务内限制全环境最多同时执行 5 个 ZIP（`EXPORT_CONCURRENCY`），涵盖历史工单和多个副本。Compose 的 `EXPORT_WORKER_CONCURRENCY` 默认每进程领取 5 个导出任务，包含成片。测试和正式的导出 Worker 限额为 2.5 vCPU、2 GiB，内存同时供 FFmpeg 成片使用。素材 ZIP 的 OSS 原生传输使用 16 MiB 分片，单包最多 2 个在途分片。成片渲染仍由独立执行池限流，并使用独立的临时文件和上传参数。回滚至仅支持 TOS 的旧镜像前，同时恢复旧环境配置；已发放的 OSS 公网 URL 保持有效。
+素材 ZIP 按用户最多等待 100 个（`EXPORT_PER_USER_QUEUE_LIMIT`），领取后释放等待名额。同子项目重复提交复用在途工单。PostgreSQL 在领取事务内限制全环境最多同时执行 5 个 ZIP（`EXPORT_CONCURRENCY`），涵盖历史工单和多个副本。`worker-export` 仅领取 ZIP，`EXPORT_WORKER_CONCURRENCY` 默认 5，容器限额为 2.5 vCPU、768 MiB。独立的 `worker-render` 仅领成片，单进程并发 1，PostgreSQL 同时限制全环境最多执行 1 个成片；容器限额为 2.5 vCPU、4 GiB。两项均为上限，CPU 仍共享宿主机容量。发布时先排空并替换原共享 worker，再启动成片 worker。素材 ZIP 的 OSS 原生传输使用 16 MiB 分片，单包最多 2 个在途分片。成片渲染仍由独立执行池限流，并使用独立的临时文件和上传参数。回滚至仅支持 TOS 的旧镜像前，同时恢复旧环境配置；已发放的 OSS 公网 URL 保持有效。
+
+拆分容量验收使用测试服独立 PostgreSQL、Redis 和同环境 OSS。4 个约 177 MiB 的素材 ZIP 与 1 个 4K 成片（16 段 × 4 秒，含歌曲和 ASS 字幕）同时执行，ZIP 容器峰值 344 MiB，4 个导出分别用时 6.88～6.99 秒；成片容器峰值 2,687 MiB，导出用时 282 秒。两个峰值均取自容器 cgroup，5 个工单全部完成，两个容器均未触发 OOM。此组数据覆盖上述输入规模。

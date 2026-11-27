@@ -20,10 +20,8 @@ services:
     build:
       args:
         BACKEND_BASE_IMAGE: ${LOCAL_BACKEND_BASE_IMAGE:-docker.1ms.run/library/python:3.12-alpine3.24@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89}
-  worker-export:
-    build:
-      args:
-        BACKEND_BASE_IMAGE: ${LOCAL_BACKEND_BASE_IMAGE:-docker.1ms.run/library/python:3.12-alpine3.24@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89}
+  worker-export: *video-worker
+  worker-render: *video-worker
   worker-chat:
     build:
       args:

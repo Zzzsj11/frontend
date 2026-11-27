@@ -34,6 +34,11 @@ services:
   worker-image:
     healthcheck: *rollback-worker-health
   worker-export:
+    command: ['--kinds', 'export,mv_export', '--concurrency', '${EXPORT_WORKER_CONCURRENCY:-5}']
+    deploy:
+      resources:
+        limits:
+          memory: 2G
     healthcheck: *rollback-worker-health
   worker-chat:
     healthcheck: *rollback-worker-health
