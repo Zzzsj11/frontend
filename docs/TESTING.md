@@ -229,6 +229,10 @@ X-Test-Run-Id: mv-regression-20261117-a81f6d
 
 刷新凭证按 family 轮换：旧凭证超过 5 秒缓冲窗口后被重用，会撤销该 family 的全部刷新凭证并提高账号访问凭证版本，已有 access token 随即失效；短窗口重复请求只拒绝，避免将多个页签的并发刷新立即判作盗用。测试不得输出原始凭证。
 
+### 测试服万片排队验收
+
+在测试服用 `scripts/staging-storyboard-capacity.sh` 作为 `release_bundle.py accept` 的验收命令。脚本只读核对实际发布版本、站点健康和账号额度分布，再以运行中的测试版后端镜像及同版本数据服务镜像启动临时 PostgreSQL / Redis。三个临时容器共享独立的 loopback 网络，数据库使用 tmpfs。万片随机与定制用例通过真实 API、禁网模型替身和专用测试账号验收，终止后只清理本次资源。
+
 ### 测试服视频并发联调
 
 在已部署相同版本的 MV 测试机运行 `scripts/test-video-mock-capacity.sh`。该入口使用测试机的个人平台 Key，创建和查询经过 MV 的 all in one 适配器。专用工单类型 `mock_video_acceptance` 将平台验收的 2500 个占位与业务视频 2000 个槽位隔离，每笔受理写入 MV 工单及 Agent 用量记录。每个请求同时指定 URL 和请求体的 mock 开关。测试进程核对零积分、无供应商任务 ID 和空媒体终态。
