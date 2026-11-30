@@ -9,6 +9,7 @@ import GeneralStoryboardModal from './GeneralStoryboardModal.vue'
 import CreativeVideoModal from './CreativeVideoModal.vue'
 import AppIcon from './AppIcon.vue'
 import StoryboardOutlineModal from './StoryboardOutlineModal.vue'
+import StoryboardBatchProgress from './StoryboardBatchProgress.vue'
 import { useAuthStore } from '../stores/auth'
 import { confirmDialog } from '../composables/useConfirmDialog'
 import { normalizeShotOptions } from '../mediaConstraints'
@@ -352,6 +353,12 @@ const confirmBatchGenerate = async () => {
         </div>
       </div>
     </header>
+
+    <StoryboardBatchProgress
+      v-if="auth.user && store.activeTaskId && store.activeStoryboardConfig.serverManaged === true"
+      :key="`${auth.user.id}/${store.activeTaskId}`"
+      :task-id="store.activeTaskId"
+    />
 
     <!-- ASS 两阶段流程：大纲阶段状态横幅 -->
     <div
