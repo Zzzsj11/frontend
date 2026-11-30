@@ -9,7 +9,7 @@ import re
 import subprocess
 import tempfile
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,7 +152,7 @@ def accept(sha, destination, checks):
                 "tags": refs,
                 "images": images,
                 "archive_sha256": digest(archive),
-                "accepted_at": datetime.now(timezone.utc).isoformat(),
+                "accepted_at": datetime.now(UTC).isoformat(),
                 "mode": info["deployMode"],
             }
             (folder / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
