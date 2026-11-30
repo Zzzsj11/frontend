@@ -8,14 +8,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .agent_attribution import attribution_context, current_agent_attribution, current_test_run_id
 from .config import settings
 from .database import session_factory
 from .error_logging import _redact, redact_error_text
-from .generation_constraints import video_job_timeout_seconds
+from .generation_constraints import ALL_IN_ONE_VIDEO_JOB_TIMEOUT_SECONDS, video_job_timeout_seconds
 from .models import GenerationJobModel, ProjectModel, ProjectTaskModel, SceneAssetModel, ShotAssetModel, StoryboardLineModel, TokenUsageModel, utcnow
 from .redis_store import ExecutionStoreUnavailable, acquire_execution_lease, cache_job, notify_worker, release_execution_lease, renew_execution_lease
 from .token_usage import add_token_usage, normalize_usage
@@ -30,7 +30,7 @@ VIDEO_JOB_TIMEOUT_SECONDS = 20 * 60
 
 
 class JobExpiredError(RuntimeError):
-    """The durable video job exceeded its end-to-end deadline."""
+    """The durable job is no longer eligible to continue execution."""
 
 
 def _timestamp(value: datetime | float) -> float:
@@ -93,6 +93,7 @@ class Job:
     request: dict[str, Any] | None = None
     provider: str | None = None
     provider_task_id: str | None = None
+    started_at: float | None = None
     provider_submitted_at: float | None = None
     idempotency_key: str | None = None
     worker_id: str | None = None
@@ -272,12 +273,13 @@ class JobManager:
         project_id: str | None = None,
         project_task_id: str | None = None,
         storyboard_line_id: str | None = None,
+        text_model_selection: dict | None = None,
     ) -> Job:
         """Add a replayable job to the caller's transaction without dispatching it."""
         if kind in {"chat", "ass_outline", "general_outline", "ass_segment_retry", "storyboard_line", "prompt_optimization"}:
             from .generation_preferences import snapshot_text_selection
 
-            request = {**request, "_textSelection": await snapshot_text_selection(session, user_id, kind)}
+            request = {**request, "_textSelection": text_model_selection or await snapshot_text_selection(session, user_id, kind)}
         now = time.time()
         generation_origin, agent_name, agent_run_id = current_agent_attribution()
         job = Job(
@@ -352,8 +354,9 @@ class JobManager:
                 model.attempt = job.attempt
                 if job.idempotency_key:
                     model.idempotency_key = job.idempotency_key
-                if job.status == "running" and job.phase != "claimed" and model.started_at is None:
-                    model.started_at = utcnow()
+                if job.status == "running" and job.phase != "claimed":
+                    model.started_at = model.started_at or utcnow()
+                    job.started_at = _timestamp(model.started_at)
                 if job.status in {"succeeded", "failed", "cancelled"}:
                     model.finished_at = utcnow()
                 from .export_state import sync_export_failure
@@ -723,27 +726,32 @@ class JobManager:
             await session.commit()
 
     async def expire_overdue_video_jobs(self) -> int:
-        """Fail video jobs after their channel's end-to-end deadline, including queue time."""
-        threshold = utcnow() - timedelta(seconds=VIDEO_JOB_TIMEOUT_SECONDS)
+        """Expire execution and provider polling; locally queued work has no provider deadline."""
+        now = utcnow()
+        row = GenerationJobModel
+        # Fall back to creation time for old running rows that predate the execution timestamps.
+        execution_start = func.coalesce(row.provider_submitted_at, row.started_at, row.claimed_at, row.created_at)
+        platform = or_(func.coalesce(row.provider, "") == "all-in-one", func.coalesce(row.request["model"].as_string(), "").endswith("-all-in-one"))
         expired: list[Job] = []
         async with session_factory() as session:
-            rows = list(
-                (
-                    await session.execute(
-                        select(GenerationJobModel).where(
-                            GenerationJobModel.kind == "video",
-                            GenerationJobModel.status.in_(("queued", "running")),
-                            GenerationJobModel.created_at <= threshold,
-                            GenerationJobModel.deleted_at.is_(None),
-                        )
-                    )
-                ).scalars()
+            rows = await session.scalars(
+                select(row)
+                .where(
+                    row.kind == "video",
+                    row.status.in_(("queued", "running")),
+                    row.deleted_at.is_(None),
+                    or_(row.status == "running", row.provider_task_id.is_not(None), row.idempotency_key.is_not(None)),
+                    or_(
+                        platform & (execution_start <= now - timedelta(seconds=ALL_IN_ONE_VIDEO_JOB_TIMEOUT_SECONDS)),
+                        ~platform & (execution_start <= now - timedelta(seconds=VIDEO_JOB_TIMEOUT_SECONDS)),
+                    ),
+                )
+                .with_for_update(skip_locked=True)
             )
             for model in rows:
-                if time.time() - _timestamp(model.created_at) < video_job_timeout_seconds(model.provider, model.request):
-                    continue
                 model.status = "failed"
-                model.phase = "manual_review" if model.phase == "submitting_provider" else "failed"
+                uncertain_submit = model.phase == "submitting_provider" or (model.idempotency_key and not model.provider_task_id)
+                model.phase = "manual_review" if uncertain_submit else "failed"
                 model.error = (
                     "视频生成超过2小时，已判定失败，请核查原任务"
                     if video_job_timeout_seconds(model.provider, model.request) > VIDEO_JOB_TIMEOUT_SECONDS
@@ -788,7 +796,7 @@ class JobManager:
         if idempotency_key:
             job.idempotency_key = idempotency_key
         job.updated_at = time.time()
-        job.provider_submitted_at = job.updated_at
+        job.provider_submitted_at = job.provider_submitted_at or job.updated_at
         async with session_factory() as session:
             model = await session.get(GenerationJobModel, job.id, with_for_update=True)
             if job.worker_id and (not model or model.worker_id != job.worker_id):
@@ -797,7 +805,8 @@ class JobManager:
                 model.provider, model.provider_task_id = job.provider, job.provider_task_id
                 model.idempotency_key = job.idempotency_key
                 model.phase = job.phase
-                model.provider_submitted_at = utcnow()
+                model.provider_submitted_at = model.provider_submitted_at or utcnow()
+                job.provider_submitted_at = _timestamp(model.provider_submitted_at)
                 await session.commit()
         await cache_job(job.id, job.public())
 
@@ -821,6 +830,7 @@ class JobManager:
             request=model.request,
             provider=model.provider,
             provider_task_id=model.provider_task_id,
+            started_at=_timestamp(model.started_at or model.claimed_at) if model.started_at or model.claimed_at else None,
             provider_submitted_at=_timestamp(model.provider_submitted_at) if model.provider_submitted_at else None,
             idempotency_key=model.idempotency_key,
             worker_id=model.worker_id,
@@ -889,6 +899,7 @@ class JobManager:
         """重启后恢复媒体生成任务：内存协程已丢，有供应商 taskId 且未过期的续跑轮询挽回结果，其余判败"""
         now = time.time()
         to_resume: list[Job] = []
+        queued_video_ids = []
         stale_failed: list[Job] = []
         async with session_factory() as session:
             rows = (
@@ -905,7 +916,19 @@ class JobManager:
                 .all()
             )
             for model in rows:
-                age = now - _timestamp(model.created_at)
+                if (
+                    model.kind == "video"
+                    and model.status == "queued"
+                    and model.phase == "queued"
+                    and not (model.started_at or model.claimed_at or model.idempotency_key or model.provider_task_id)
+                    and (model.request or {}).get("_serverManagedBatch") is True
+                ):
+                    queued_video_ids.append(model.id)
+                    continue
+                since = model.created_at
+                if model.kind == "video":
+                    since = model.provider_submitted_at or model.started_at or model.claimed_at or since
+                age = now - _timestamp(since)
                 if model.provider_task_id and age <= RECOVERY_WINDOW_SECONDS:
                     to_resume.append(self._from_model(model))
                     continue
@@ -918,7 +941,11 @@ class JobManager:
             await cache_job(job.id, job.public())
         for job in to_resume:
             asyncio.create_task(self._run(job, runner))
-        return {"resumed": len(to_resume), "failed": len(stale_failed)}
+        if queued_video_ids:
+            from .storyboard_batch import dispatch_inline_videos
+
+            await dispatch_inline_videos(queued_video_ids)
+        return {"resumed": len(to_resume) + len(queued_video_ids), "failed": len(stale_failed)}
 
     async def resume_one(self, job_id: str, runner: JobRunner) -> Job | None:
         """对账发现供应商仍在执行而本机无活跃协程时，重新挂起轮询（不重复提交任务）"""

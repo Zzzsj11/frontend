@@ -79,3 +79,42 @@ def test_per_user_limit_resets_on_next_natural_day(client, monkeypatch) -> None:
 
     monkeypatch.setattr(usage_quota, "quota_date", lambda: date(2026, 8, 18))
     asyncio.run(consume())
+
+
+async def test_bulk_video_admission_is_owned_and_atomic(client, monkeypatch):
+    from dataclasses import replace
+
+    from sqlalchemy import select
+
+    from app import usage_quota
+    from app.database import session_factory
+    from app.models import DailyUsageQuotaModel, GenerationJobModel, utcnow
+
+    owner = client.post("/api/admin/users", json={"username": "bulk-video-capacity", "password": "secure-pass-123", "daily_video_limit": 4}).json()["id"]
+    other = client.get("/api/auth/me").json()["id"]
+    monkeypatch.setattr(usage_quota, "settings", replace(usage_quota.settings, video_queue_limit_per_user=3))
+    async with session_factory.begin() as db:
+        db.add_all(
+            [
+                GenerationJobModel(id="bulk-running", user_id=owner, kind="video", status="running"),
+                GenerationJobModel(id="bulk-recovering", user_id=owner, kind="video", status="queued", provider_task_id="upstream"),
+                GenerationJobModel(id="bulk-deleted", user_id=owner, kind="video", status="queued", deleted_at=utcnow()),
+                GenerationJobModel(id="bulk-other", user_id=other, kind="video", status="queued"),
+            ]
+        )
+    async with session_factory.begin() as db:
+        await usage_quota.reserve_video_admission(db, owner, count=3)
+        db.add_all([GenerationJobModel(id=f"bulk-admitted-{index}", user_id=owner, kind="video", status="queued") for index in range(3)])
+    async with session_factory() as db:
+        with pytest.raises(HTTPException, match="可用 0 个名额"):
+            await usage_quota.reserve_video_admission(db, owner)
+        await db.rollback()
+    async with session_factory.begin() as db:
+        for index in range(3):
+            job = await db.get(GenerationJobModel, f"bulk-admitted-{index}")
+            job.status = "running"
+    async with session_factory() as db:
+        with pytest.raises(HTTPException, match="今日剩余 1 次"):
+            await usage_quota.reserve_video_admission(db, owner, count=2)
+        total = await db.scalar(select(DailyUsageQuotaModel.usage_count).where(DailyUsageQuotaModel.user_id == owner, DailyUsageQuotaModel.category == "video"))
+        assert total == 3

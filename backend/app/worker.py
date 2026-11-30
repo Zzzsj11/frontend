@@ -262,7 +262,8 @@ async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], que
                 # supports business-ID lookup, but does not promise deduplication.
                 model.status = "queued"
                 model.phase = "queued"
-                model.started_at = None
+                if model.kind != "video":
+                    model.started_at = None
                 model.attempt += 1
                 resumed += 1
             else:

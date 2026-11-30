@@ -564,13 +564,14 @@ def _remaining_provider_timeout(job: Job, timeout_seconds: int) -> float:
 
 
 def _remaining_video_job_timeout(job: Job) -> float:
-    """Video SLA is end-to-end from local job creation, not provider acceptance."""
+    """Keep the original execution/polling budget across lease recovery and queue delays."""
     from .generation_constraints import video_job_timeout_seconds
 
     timeout_seconds = video_job_timeout_seconds(job.provider, job.request)
-    if job.created_at <= 0:
-        return float(timeout_seconds)
-    return max(0.0, timeout_seconds - (time.time() - job.created_at))
+    start = job.provider_submitted_at or job.started_at
+    if start is None and (job.provider_task_id or job.status == "running"):
+        start = job.created_at  # Historical rows without execution timestamps.
+    return max(0.0, timeout_seconds - (time.time() - start)) if start else float(timeout_seconds)
 
 
 def _result_semaphore(kind: str) -> asyncio.Semaphore:
