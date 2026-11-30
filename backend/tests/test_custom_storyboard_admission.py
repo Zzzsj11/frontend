@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import func, select
 
 from app import custom_storyboard, domain
@@ -116,6 +117,57 @@ async def test_inline_recovery_only_reclaims_managed_outlines_after_lease_expire
         assert (await db.get(GenerationJobModel, legacy)).status == "queued"
         for job_id in (legacy, managed):
             (await db.get(GenerationJobModel, job_id)).deleted_at = utcnow()
+
+
+@pytest.mark.parametrize(("other_shot", "expected"), [("succeeded", "partial"), ("failed", "failed")])
+async def test_exhausted_last_shot_finishes_group_and_batch(client, other_shot, expected):
+    from datetime import timedelta
+
+    from app.models import StoryboardLineModel, utcnow
+    from app.worker import MAX_INTERNAL_ATTEMPTS, _recover_stale
+    from app.worker_queues import MANAGED_STORYBOARD_QUEUE
+
+    project = client.post("/api/projects", json={"name": "失租分镜"}).json()
+    owner = client.get("/api/auth/me").json()["id"]
+    task_id, line_id, provider = (uuid4().hex for _ in range(3))
+    async with session_factory.begin() as db:
+        db.add(
+            ProjectTaskModel(
+                id=task_id,
+                project_id=project["id"],
+                title="失租分镜",
+                storyboard_type="general",
+                status="generating",
+                storyboard_config={"creationBatchId": task_id, "serverManaged": True},
+            )
+        )
+        await db.flush()
+        db.add_all(
+            [
+                StoryboardLineModel(id=uuid4().hex, project_task_id=task_id, generation_status=other_shot),
+                StoryboardLineModel(id=line_id, project_task_id=task_id, generation_status="running"),
+            ]
+        )
+        await db.flush()
+        db.add(
+            GenerationJobModel(
+                id=uuid4().hex,
+                kind="storyboard_line",
+                user_id=owner,
+                project_id=project["id"],
+                project_task_id=task_id,
+                storyboard_line_id=line_id,
+                request={"_provider": provider, "_managedStoryboard": True},
+                status="running",
+                lease_expires_at=utcnow() - timedelta(seconds=1),
+                attempt=MAX_INTERNAL_ATTEMPTS,
+            )
+        )
+    assert await _recover_stale(("storyboard_line",), (provider,), MANAGED_STORYBOARD_QUEUE) == (0, 1)
+    assert client.get(f"/api/tasks/{task_id}").json()["status"] == expected
+    progress = client.get(f"/api/tasks/{task_id}/storyboard-batch-progress").json()
+    assert progress["terminal"] and progress["total"] == 2
+    assert progress["failed"] == (2 if other_shot == "failed" else 1)
 
 
 async def test_embedded_worker_starts_committed_custom_outline_and_prompt_after_restart(client, monkeypatch):

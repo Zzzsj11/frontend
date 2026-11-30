@@ -16,7 +16,7 @@ from sqlalchemy import Integer, func, or_, select, update
 from .chat import chat_manager
 from .config import settings, validate_runtime_security
 from .database import close_database, init_database, session_factory
-from .domain import _run_material_export, run_storyboard_job
+from .domain import _refresh_storyboard_status_for_task, _run_material_export, run_storyboard_job
 from .jobs import Job, durable_pool_available, jobs
 from .models import GenerationJobModel, ProjectTaskModel, WorkerInstanceModel, utcnow
 from .providers import ProviderError, check_existing_image, generate_image, generate_video, resume_generation, validate_media_job_source
@@ -190,6 +190,7 @@ async def _claim_batch(kinds, providers, worker_id, queue, free):
 async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], queue: str = "") -> tuple[int, int]:
     """只恢复租约已过期的任务；旧数据回退到 updated_at 判定。"""
     resumed = failed = 0
+    failed_storyboard_tasks = set()
     threshold = utcnow() - timedelta(seconds=settings.worker_stale_seconds)
     async with session_factory() as session:
         from .export_state import reconcile_export_failures
@@ -304,6 +305,7 @@ async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], que
                     if line and line.deleted_at is None:
                         line.generation_status = "failed"
                         line.generation_error = model.error
+                        failed_storyboard_tasks.add(line.project_task_id)
                 elif model.kind in {"export", "mv_export"}:
                     from .models import MaterialExportModel
 
@@ -337,6 +339,9 @@ async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], que
             model.heartbeat_at = None
             model.lease_expires_at = None
         await session.commit()
+    # Refresh after releasing the job locks, just as on normal prompt completion.
+    for task_id in failed_storyboard_tasks:
+        await _refresh_storyboard_status_for_task(task_id)
     return resumed, failed
 
 
