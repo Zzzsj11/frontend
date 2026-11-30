@@ -82,5 +82,5 @@ docker run --rm "${common[@]}" --name "$app_name" --network "container:$pg_name"
   -e DATABASE_URL=postgresql+asyncpg://mv_local_proof:synthetic-proof@127.0.0.1:5432/mv_local_proof \
   -e REDIS_URL=redis://127.0.0.1:6379/0 -e PYTHONPATH=/srv/mvagent \
   -e JOB_EXECUTION_MODE=worker -e JWT_SECRET=synthetic-acceptance-at-least-32-bytes \
-  -e LLM_API_KEY= -e ALL_IN_ONE_API_KEY= -e AIGC_TOKEN= -e REFRESH_COOKIE_SECURE=false \
+  -e LLM_CHANNEL= -e LLM_API_KEY=synthetic-only -e AIGC_TOKEN=synthetic-only -e ALL_IN_ONE_API_KEY= -e REFRESH_COOKIE_SECURE=false \
   --entrypoint sh "$backend_image" -ec 'python -m alembic upgrade head && python /proof/local_storyboard_batch_proof.py'
