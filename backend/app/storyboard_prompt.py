@@ -1237,7 +1237,8 @@ async def _generate_general_story_outline_v2(
         operation = "general_story_outline_v2" if attempt == 0 else "general_story_outline_v2_retry"
         try:
             call = call_override or _call
-            text = await call(client, messages, 3400, usage_records=usage_records, operation=operation, prompt_key=system_prompt.key, prompt_version=system_prompt.version)
+            budget = max(3400, 128 * expected_count + 160 * wardrobe_group_count)
+            text = await call(client, messages, budget, usage_records=usage_records, operation=operation, prompt_key=system_prompt.key, prompt_version=system_prompt.version)
             shots = _check_general_outline_v2(
                 _extract_json(text),
                 expected_count=expected_count,
@@ -1353,7 +1354,8 @@ async def generate_general_story_outline(
             await on_progress({"phase": "retry", "shotsDone": 0, "shotsTotal": expected_count, "attempt": attempt + 1})
         try:
             call = call_override or _call
-            text = await call(client, messages, 4000, usage_records=usage_records, operation=operation, prompt_key=system_prompt.key, prompt_version=system_prompt.version)
+            budget = max(4000, 192 * expected_count + 160 * wardrobe_group_count)
+            text = await call(client, messages, budget, usage_records=usage_records, operation=operation, prompt_key=system_prompt.key, prompt_version=system_prompt.version)
         except Exception as exc:
             raise StoryboardPromptError(str(exc), usage_records=usage_records) from exc
         try:

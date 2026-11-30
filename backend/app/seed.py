@@ -962,7 +962,9 @@ async def recover_stale_storyboard_generation() -> None:
                 .scalars()
                 .all()
             )
-            if statuses and all(value == "succeeded" for value in statuses):
+            if any(value in {"pending", "running"} for value in statuses):
+                task.status = "generating"
+            elif statuses and all(value == "succeeded" for value in statuses):
                 task.status = "ready"
             elif any(value == "succeeded" for value in statuses) and any(value == "failed" for value in statuses):
                 task.status = "partial"

@@ -24,6 +24,7 @@ from sqlalchemy.orm import load_only
 from .agent_attribution import require_generation_attribution
 from .auth import CurrentUser, hash_password, password_work, revoke_all_refresh_tokens, stream_session_active, user_public
 from .config import settings
+from .custom_storyboard import PROMPT_ADMISSION_LIMIT, pending_outlines
 from .database import database_session, session_factory
 from .error_logging import redact_error_text
 from .export_space import ExportSpace
@@ -32,7 +33,7 @@ from .generation_constraints import OUTLINE_STALE_SECONDS
 from .generation_timing import generation_elapsed_seconds
 from .image_download import sign_attachment_url
 from .image_model_policy import validate_image_selection
-from .jobs import Job, jobs
+from .jobs import Job, JobExpiredError, jobs
 from .material_filename import material_filename
 from .material_zip import stream_material_zip
 from .media_constraints import normalize_video_duration
@@ -1322,6 +1323,9 @@ async def _run_general_outline_generation(
         task = await session.get(ProjectTaskModel, task_id)
         if not task or task.deleted_at is not None:
             return
+        managed = bool(job and job.request.get("initialLinesPending"))
+        if managed and job.request.get("initialOutlineApplied"):
+            return {"taskId": task.id, "storyBibleVersion": STORY_BIBLE_VERSION}
         config = dict(task.storyboard_config or {})
         empty_count = int(config.get("empty_shot_count", 0))
         character_count = int(config.get("character_shot_count", 0))
@@ -1380,6 +1384,11 @@ async def _run_general_outline_generation(
             .all()
         )
         await session.refresh(task, with_for_update=True)
+        if managed:
+            stored = await session.get(GenerationJobModel, job.id, with_for_update=True)
+            if not stored or stored.deleted_at or stored.worker_id != job.worker_id:
+                raise JobExpiredError("定制分镜大纲已删除或被其他 Worker 接管")
+            stored.request = {**stored.request, "initialOutlineApplied": True}
         done_config = dict(task.storyboard_config or {})
         done_config["total_duration"] = sum(durations)
         done_config["storyBible"] = story_bible
@@ -1436,6 +1445,8 @@ async def regenerate_storyboard_outline(task_id: str, user: CurrentUser, db: Asy
             .limit(1)
         ):
             raise HTTPException(409, "分镜大纲正在生成中，请等待本轮完成后再提交")
+    if (task.storyboard_config or {}).get("serverManaged") and task.status == "generating":
+        raise HTTPException(409, "后台正在生成本组初次提示词，请等待当前批次完成")
     cast_links = list(
         (await db.execute(select(ProjectCastModel).where(ProjectCastModel.project_task_id == task.id, ProjectCastModel.deleted_at.is_(None)).order_by(ProjectCastModel.sort_order)))
         .scalars()
@@ -1471,6 +1482,7 @@ async def regenerate_storyboard_outline(task_id: str, user: CurrentUser, db: Asy
 
     if task.storyboard_type == "general":
         config = dict(task.storyboard_config or {})
+        config.pop("serverManaged", None)
         shots_total = int(config.get("empty_shot_count", 0)) + int(config.get("character_shot_count", 0))
         progress = {"phase": "generating", "shotsDone": 0, "shotsTotal": shots_total, "startedAt": utcnow().isoformat()}
         job = await jobs.enqueue(
@@ -1894,7 +1906,7 @@ async def run_storyboard_job(job: Job) -> dict[str, Any]:
         # indefinitely in outlining/segment_retry after a durable job fails.
         # A single prompt-line failure is represented by that line and must not
         # be mislabeled as a whole-outline failure.
-        if job.kind == "storyboard_line":
+        if job.kind == "storyboard_line" or isinstance(exc, JobExpiredError):
             raise
         async with session_factory() as session:
             task = await session.get(ProjectTaskModel, task_id)
@@ -2560,7 +2572,9 @@ async def _refresh_storyboard_status(db: AsyncSession, task: ProjectTaskModel, *
         .scalars()
         .all()
     )
-    if statuses == {"succeeded"}:
+    if statuses & {"pending", "running"}:
+        task.status = "generating"
+    elif statuses == {"succeeded"}:
         task.status = "ready"
     elif {"succeeded", "failed"} <= statuses:
         task.status = "partial"
@@ -2636,7 +2650,7 @@ async def _running_line_count(db: AsyncSession, user_id: str) -> int:
     )
 
 
-async def _enqueue_storyboard_line(db, task, line, lines, force, user):
+async def _enqueue_storyboard_line(db, task, line, lines, force, user, *, prepaid_selection: dict | None = None):
     if task.storyboard_type == "ass" and (line.shot_options or {}).get("outlineStatus") in {"pending", "failed"}:
         raise HTTPException(422, "该分镜所在场景段尚未生成大纲，请先生成分镜大纲")
     if line.generation_status == "running":
@@ -2691,7 +2705,8 @@ async def _enqueue_storyboard_line(db, task, line, lines, force, user):
     ).hexdigest()
     if not force and line.generation_status == "succeeded" and line.prompt_context_hash == context_hash:
         return await line_json(db, line, [item.digital_human_id for item in line_cast])
-    await consume_daily_quota(db, user_id=user.id, category="chat", commit=False)
+    if prepaid_selection is None:
+        await consume_daily_quota(db, user_id=user.id, category="chat", commit=False)
     line.generation_status, line.generation_error = "running", None
     line.generation_attempt += 1
     queued = await jobs.enqueue(
@@ -2709,6 +2724,7 @@ async def _enqueue_storyboard_line(db, task, line, lines, force, user):
         project_id=task.project_id,
         project_task_id=task.id,
         storyboard_line_id=line.id,
+        text_model_selection=prepaid_selection,
     )
     queued.idempotency_key = f"storyboard:{line.id}:{context_hash}"
     persisted_job = await db.get(GenerationJobModel, queued.id)
@@ -2753,7 +2769,14 @@ async def _submit_storyboard_lines(db, task_id, line_ids, force, user, *, batch=
     by_id = {line.id: line for line in lines}
     if any(line_id not in by_id for line_id in line_ids):
         raise HTTPException(404, "分镜不存在或不属于指定子项目")
-    if await _running_line_count(db, user.id) + len(line_ids) > 100:
+    if await db.scalar(
+        pending_outlines()
+        .with_only_columns(GenerationJobModel.id)
+        .where(GenerationJobModel.project_task_id == task_id, GenerationJobModel.user_id == user.id, GenerationJobModel.status.in_(("queued", "running", "succeeded")))
+        .limit(1)
+    ):
+        raise HTTPException(409, "后台正在提交本组初次提示词，请等待当前批次完成")
+    if await _running_line_count(db, user.id) + len(line_ids) > PROMPT_ADMISSION_LIMIT:
         raise HTTPException(429, "同时进行的提示词生成已达上限（100 条），请等待部分完成后再试")
     accepted = [await _enqueue_storyboard_line(db, task, by_id[line_id], lines, force, user) for line_id in line_ids]
     await db.commit()

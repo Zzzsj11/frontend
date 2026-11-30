@@ -172,15 +172,18 @@ async def lifespan(_app: FastAPI):
         recovered = await jobs.recover_stale_jobs(resume_generation)
         if recovered["resumed"] or recovered["failed"]:
             logger.info("媒体生成任务恢复：续跑 %s 个，判败 %s 个", recovered["resumed"], recovered["failed"])
+    from .custom_storyboard import serve as admit_custom_prompts
     from .video_reconciliation import serve as reconcile_videos
 
+    custom_prompts = asyncio.create_task(admit_custom_prompts())
     reconciler = asyncio.create_task(reconcile_videos())
     reaper = asyncio.create_task(stale_generation_reaper())
     try:
         yield
     finally:
+        custom_prompts.cancel()
         reconciler.cancel()
-        await asyncio.gather(reconciler, return_exceptions=True)
+        await asyncio.gather(custom_prompts, reconciler, return_exceptions=True)
         reaper.cancel()
         with suppress(asyncio.CancelledError):
             await reaper
