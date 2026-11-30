@@ -69,18 +69,24 @@ def test_shot_direction_migration_preserves_history_and_is_idempotent():
     engine.dispose()
 
 
-@pytest.mark.parametrize("policy_version", ["historical", "period-hair", "custom"])
+@pytest.mark.parametrize("policy_version", ["historical", "period-hair", "relaxed", "relaxed-period-hair", "custom"])
 def test_general_character_policy_migration_preserves_custom_rules_and_history(policy_version):
     root = Path(__file__).resolve().parents[1]
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "migrations"))
-    migration = ScriptDirectory.from_config(config).get_revision("5bc7e2a19d40").module
+    scripts = ScriptDirectory.from_config(config)
+    migration = scripts.get_revision("5bc7e2a19d40").module
+    relaxed_upgrade = scripts.get_revision("8d1e4c6a72bf").module
     default = DEFAULT_PROMPTS[migration.KEY]
     custom_rule = "拍摄须遵守场地规定。"
     if policy_version == "historical":
         original = migration.LEGACY_BASES[-1] + migration.LEGACY_DIRECTION + custom_rule
     elif policy_version == "period-hair":
         original = migration.LEGACY_BASE_WITH_PERIOD_HAIR + migration.LEGACY_DIRECTION_WITH_PERIOD_HAIR + custom_rule
+    elif policy_version == "relaxed":
+        original = migration.LEGACY_BASES[-1].replace("肤色、年龄感和发型", "肤色和年龄感", 1) + migration.LEGACY_DIRECTION + custom_rule
+    elif policy_version == "relaxed-period-hair":
+        original = migration.LEGACY_BASE_WITH_PERIOD_HAIR.replace("肤色、年龄感和发型", "肤色和年龄感", 1) + migration.LEGACY_DIRECTION_WITH_PERIOD_HAIR + custom_rule
     else:
         original = "空镜严禁人物。按自定义规则分配主角。" + custom_rule
 
@@ -107,6 +113,8 @@ def test_general_character_policy_migration_preserves_custom_rules_and_history(p
         with Operations.context(MigrationContext.configure(conn)):
             migration.upgrade()
             migration.upgrade()
+            relaxed_upgrade.upgrade()
+            relaxed_upgrade.upgrade()
 
         template = conn.execute(sa.select(templates)).mappings().one()
         rows = conn.execute(sa.select(versions).order_by(versions.c.version)).mappings().all()
