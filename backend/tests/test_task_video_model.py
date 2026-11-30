@@ -198,3 +198,5 @@ def test_preview_and_rejected_apply_do_not_change_global_preference(client, mode
     applied = change(client, headers, task_id, apply=True, preview_token=preview["previewToken"], channel="test-channel")
     assert applied.status_code == 200, applied.text
     assert applied.json()["generationPreferences"]["video"] == {"model": "minimax-h3-all-in-one", "channel": "test-channel"}
+    assert all(item["shotOptions"]["channel"] == "test-channel" for item in applied.json()["lines"])
+    assert applied.json()["task"]["storyboardConfig"]["videoModelDefaults"]["channel"] == "test-channel"

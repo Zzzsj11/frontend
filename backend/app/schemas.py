@@ -247,6 +247,8 @@ class ImageGenerationCreate(BaseModel):
 
 
 class VideoGenerationCreate(BaseModel):
+    # Keep pre-existing request fingerprints unchanged for callers using account preferences.
+    use_saved_shot_model: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     require_requested_route: bool = False
     person_asset_mode: StrictBool = False
     person_reference_indices: list[StrictInt] = Field(default_factory=list, max_length=9)

@@ -54,16 +54,35 @@ async def apply_media_preference(db: AsyncSession, user_id: str, modality: str, 
             payload.resolution = "2K"
     if payload.channel:
         model = await visible_model(db, payload.model)
-        if catalogs is None:
-            catalog = await fetch_channels(model.provider_model_id, user_id)
-        elif model.provider_model_id in catalogs:
-            catalog = catalogs[model.provider_model_id]
-        else:
-            raise HTTPException(409, "生成偏好已改变，请重试")
-        channel = next((item for item in catalog["channels"] if item.get("channel") == payload.channel and item.get("available") is True), None)
-        if channel is None:
-            raise HTTPException(422, "所选渠道不可用，请重新选择")
-        validate_channel_parameters(modality, payload, channel.get("capabilities") or {})
+        await validate_selected_channel(model, user_id, modality, payload, catalogs)
+
+
+async def apply_saved_shot_selection(db, user_id, payload, options, config, *, catalogs=None):
+    stored_model = options.get("videoModel") or config.get("videoModel") or config.get("video_model")
+    if not stored_model or payload.model != stored_model:
+        raise HTTPException(409, "指定模型与原分镜保存的模型不符，请刷新后重试")
+    # Explicit null on the line means automatic, even if a task-level channel was previously saved.
+    channel = options.get("channel", config.get("channel"))
+    if (payload.channel is not None or payload.require_requested_route) and (not channel or channel != payload.channel):
+        raise HTTPException(409, "指定渠道与原分镜保存的渠道不符，请刷新后重试")
+    payload.channel = channel
+    model = await visible_model(db, stored_model)
+    if channel:
+        await validate_selected_channel(model, user_id, "video", payload, catalogs)
+
+
+async def validate_selected_channel(model, user_id, modality, payload, catalogs):
+    upstream = model.provider_model_id
+    if catalogs is None or upstream not in catalogs:
+        catalog = await fetch_channels(upstream, user_id)
+        if catalogs is not None:
+            catalogs[upstream] = catalog
+    else:
+        catalog = catalogs[upstream]
+    channel = next((item for item in catalog["channels"] if item.get("channel") == payload.channel and item.get("available") is True), None)
+    if channel is None:
+        raise HTTPException(422, "所选渠道不可用，请重新选择")
+    validate_channel_parameters(modality, payload, channel.get("capabilities") or {})
 
 
 def validate_channel_parameters(modality: str, payload, capabilities: dict) -> None:

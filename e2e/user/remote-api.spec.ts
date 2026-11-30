@@ -162,6 +162,21 @@ test('remote API contract, authorization, isolation and soft-delete journey', as
         201,
       )
       const taskId = task.id
+      // The unregistered model also prevents a paid call on older deployments.
+      const missingShot = {
+        use_saved_shot_model: true,
+        project_task_id: taskId,
+        model: 'unregistered-contract-fixture',
+        prompt: '接口校验',
+      }
+      for (const [path, data] of [
+        ['/api/generations/videos', missingShot],
+        ['/api/generations/videos/batch', { items: [missingShot] }],
+      ] as const) {
+        const refused = await user.post(path, { data })
+        expect(refused.status()).toBe(422)
+        expect((await refused.json()).detail).toContain('子项目、分镜和原模型')
+      }
       await json(
         await user.patch(`/api/tasks/${taskId}`, { data: { title: `Manual updated ${runId}` } }),
       )

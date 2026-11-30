@@ -153,6 +153,7 @@ async def change_task_video_model(task_id: str, payload: TaskVideoModelChange, u
         if line.source == "creative":
             blockers.append(f"第 {number} 镜：创意分镜使用独立参考素材，请单独设置模型")
         plan, changes, errors = plan_line(line.shot_options or {}, model, number)
+        plan["channel"] = payload.channel
         plans.append({"id": line.id, "shotOptions": plan})
         adjustments.extend(changes)
         blockers.extend(errors)
@@ -185,7 +186,8 @@ async def change_task_video_model(task_id: str, payload: TaskVideoModelChange, u
         **(task.storyboard_config or {}),
         "video_model": model.code,
         "videoModel": model.code,
-        "videoModelDefaults": {"videoModel": model.code, "resolution": default_resolution, "h3Mode": "auto"},
+        "channel": payload.channel,
+        "videoModelDefaults": {"videoModel": model.code, "resolution": default_resolution, "h3Mode": "auto", "channel": payload.channel},
         "resolution": default_resolution,
         "videoModelRevision": token,
     }

@@ -396,8 +396,8 @@ async def owned_task(db: AsyncSession, user_id: str, task_id: str) -> ProjectTas
     return item
 
 
-async def owned_line(db: AsyncSession, user_id: str, line_id: str) -> StoryboardLineModel:
-    result = await db.execute(
+async def owned_line(db: AsyncSession, user_id: str, line_id: str, *, lock_selection: bool = False) -> StoryboardLineModel:
+    query = (
         select(StoryboardLineModel)
         .join(ProjectTaskModel, ProjectTaskModel.id == StoryboardLineModel.project_task_id)
         .join(ProjectModel, ProjectModel.id == ProjectTaskModel.project_id)
@@ -409,7 +409,10 @@ async def owned_line(db: AsyncSession, user_id: str, line_id: str) -> Storyboard
             ProjectModel.deleted_at.is_(None),
         )
     )
-    item = result.scalar_one_or_none()
+    if lock_selection:
+        # Hold the saved settings and their active ownership chain until video admission commits.
+        query = query.with_for_update(read=True).execution_options(populate_existing=True)
+    item = await db.scalar(query)
     if not item:
         raise HTTPException(404, "分镜不存在")
     return item

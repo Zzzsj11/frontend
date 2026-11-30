@@ -644,11 +644,13 @@ async def create_ass_storyboard(
     }
 
 
-async def generation_context(user: UserModel, task_id: str | None, line_id: str | None, db: AsyncSession) -> tuple[str | None, str | None, str | None]:
+async def generation_context(
+    user: UserModel, task_id: str | None, line_id: str | None, db: AsyncSession, *, lock_selection: bool = False
+) -> tuple[str | None, str | None, str | None]:
     if not task_id and not line_id:
         return None, None, None
     if line_id:
-        line = await owned_line(db, user.id, line_id)
+        line = await owned_line(db, user.id, line_id, lock_selection=lock_selection)
         task = await owned_task(db, user.id, line.project_task_id)
         if task_id and task.id != task_id:
             raise HTTPException(422, "分镜不属于指定子项目")
@@ -873,7 +875,9 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
     if not payload.require_requested_route:
         original_input.pop("require_requested_route", None)
     await db.scalar(select(UserModel).where(UserModel.id == user.id).with_for_update().execution_options(populate_existing=True))
-    project_id, task_id, line_id = await generation_context(user, payload.project_task_id, payload.storyboard_line_id, db)
+    if payload.use_saved_shot_model and not (payload.storyboard_line_id and payload.project_task_id and payload.model):
+        raise HTTPException(422, "按原分镜模型生成需要指定子项目、分镜和原模型")
+    project_id, task_id, line_id = await generation_context(user, payload.project_task_id, payload.storyboard_line_id, db, lock_selection=payload.use_saved_shot_model)
     # 重放原请求不读取新偏好，也不要求原模型/渠道仍可用于新生成。
     if payload.request_id:
         existing = await db.scalar(
@@ -898,8 +902,6 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
             return reused
     if payload.model:
         await require_active_model(db, payload.model, "video")
-    await apply_media_preference(db, user.id, "video", payload, catalogs=catalogs)
-    model, provider = await require_active_model(db, payload.model or settings.video_model, "video")
     if task_id:
         await lock_video_task(db, task_id)
     task = await db.get(ProjectTaskModel, task_id) if task_id else None
@@ -908,10 +910,18 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
         await db.refresh(task)
     if line:
         await db.refresh(line)
+    if payload.use_saved_shot_model:
+        from .generation_preferences import apply_saved_shot_selection
+
+        await apply_saved_shot_selection(db, user.id, payload, line.shot_options or {}, task.storyboard_config or {}, catalogs=catalogs)
+    else:
+        await apply_media_preference(db, user.id, "video", payload, catalogs=catalogs)
+    model, provider = await require_active_model(db, payload.model or settings.video_model, "video")
     preferred_video = (user.generation_preferences or {}).get("video") or {}
     line_model = (line.shot_options or {}).get("videoModel") if line else None
     if (
-        task
+        not payload.use_saved_shot_model
+        and task
         and (task.storyboard_config or {}).get("videoModelRevision")
         and line
         and (not preferred_video or preferred_video.get("model") == line_model)
@@ -1017,29 +1027,8 @@ async def create_video_generations_batch(
 ) -> dict:
     """一次受理最多200个视频工单；每个工单仍独立持久化、计费、重试和回填素材。"""
     # Replays do not consume quota, reserve funds or dispatch the original job again.
-    from .generation_preferences import fetch_channels, visible_model
-
-    preference = (user.generation_preferences or {}).get("video") or {}
-    specified = [item for item in payload.items if (preference.get("channel") if preference else item.channel)]
+    # Load each effective model's catalog once. Replayed jobs return before channel discovery.
     catalogs = {}
-    if specified:
-        request_key = GenerationJobModel.request["request_id"].as_string()
-        known = set(
-            (
-                await db.execute(
-                    select(GenerationJobModel.storyboard_line_id, request_key).where(
-                        GenerationJobModel.user_id == user.id,
-                        GenerationJobModel.deleted_at.is_(None),
-                        GenerationJobModel.kind == "video",
-                        request_key.in_([item.request_id for item in specified if item.request_id]),
-                    )
-                )
-            ).all()
-        )
-        codes = {preference.get("model") or item.model or settings.video_model for item in specified if (item.storyboard_line_id, item.request_id) not in known}
-        for code in sorted(codes):
-            model = await visible_model(db, code)
-            catalogs[model.provider_model_id] = await fetch_channels(model.provider_model_id, user.id)
     pending = [(item, await _enqueue_video_generation(item, user, db, catalogs=catalogs)) for item in payload.items]
     new_items = [item for item, job in pending if not getattr(job, "reused", False)]
     if new_items:
