@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, useId, watch } from 'vue'
 import { PopoverRoot, PopoverTrigger, PopoverPortal, PopoverContent } from 'reka-ui'
 import { useGenerationPreferences, type GenerationModality } from '../stores/generationPreferences'
+import SelectChevron from './base/SelectChevron.vue'
 const props = withDefaults(
   defineProps<{
     beforeSelect?: (model: string) => boolean
@@ -35,6 +36,8 @@ const emit = defineEmits<{
   'update:channel': [value: string | null]
 }>()
 const preferences = useGenerationPreferences()
+const generatedId = useId()
+const selectId = computed(() => props.id || generatedId)
 const open = ref(false)
 const expanded = ref('')
 const channelLoading = ref(false)
@@ -111,22 +114,23 @@ async function choose(value: string, channel: string | null) {
 </script>
 <template>
   <div class="model-channel-field" @click.stop>
-    <label v-if="label" :for="id || undefined">{{ label }}</label>
+    <label v-if="label" class="generation-model-label" :for="selectId">{{ label }}</label>
     <PopoverRoot v-model:open="open">
       <PopoverTrigger
-        :id="id || undefined"
-        class="model-channel-trigger"
+        :id="selectId"
+        class="generation-model-trigger"
         data-model-channel-trigger
         :aria-label="ariaLabel"
         :disabled="disabled || preferences.saving"
       >
-        <span>{{ labelText }}</span
-        ><small>{{ channelText }}</small
-        ><span aria-hidden="true">⌄</span>
+        <span class="generation-model-value" :title="labelText">{{ labelText }}</span>
+        <small class="channel-summary" :title="channelText">{{ channelText }}</small>
+        <SelectChevron />
       </PopoverTrigger>
       <PopoverPortal>
         <PopoverContent
           class="generation-model-menu model-channel-menu"
+          :aria-labelledby="selectId"
           :side-offset="6"
           align="start"
           @escape-key-down="(event: KeyboardEvent) => event.stopPropagation()"
@@ -197,7 +201,6 @@ async function choose(value: string, channel: string | null) {
   width: 100%;
   min-width: 0;
 }
-.model-channel-trigger,
 .model-channel-row button,
 .channel-options button {
   font: inherit;
@@ -208,16 +211,13 @@ async function choose(value: string, channel: string | null) {
   padding: 8px 10px;
   cursor: pointer;
 }
-.model-channel-trigger {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  text-align: left;
-}
-.model-channel-trigger small {
-  margin-left: auto;
+.channel-summary {
+  max-width: 50%;
+  overflow: hidden;
   color: var(--text-secondary);
+  font-size: var(--font-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .model-channel-row {
   display: flex;
@@ -245,11 +245,13 @@ async function choose(value: string, channel: string | null) {
   color: var(--text-secondary);
   font-size: var(--font-sm);
 }
-button:hover,
+.model-channel-row button:hover,
+.channel-options button:hover,
 button[aria-pressed='true'] {
   background: var(--primary-light);
 }
-button:disabled {
+.model-channel-row button:disabled,
+.channel-options button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }

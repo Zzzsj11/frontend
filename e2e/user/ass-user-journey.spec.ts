@@ -449,6 +449,23 @@ test('user generates an editable storyboard from ASS', async ({ page }) => {
   const general = page.locator('.modal').filter({ hasText: '定制通用分镜' })
   await expect(general.getByLabel('清晰度 *')).toHaveAttribute('data-value', '720p')
   const generalText = general.getByLabel('文本模型', { exact: true })
+  const dropdownRows = [
+    [general.getByLabel('清晰度 *'), generalText, general.getByLabel('视频模型', { exact: true })],
+    [
+      general.getByLabel('图片清晰度', { exact: true }),
+      general.getByLabel('图片模型', { exact: true }),
+    ],
+  ]
+  for (const [resolution, ...models] of dropdownRows) {
+    const reference = (await resolution.boundingBox())!
+    expect(reference.height).toBe(44)
+    for (const model of models) {
+      const box = (await model.boundingBox())!
+      expect(box.width).toBeCloseTo(reference.width, 1)
+      expect(box.height).toBe(reference.height)
+      expect(box.y).toBe(reference.y)
+    }
+  }
   await expect(generalText).toContainText('测试渠道')
   await generalText.click()
   await page.getByRole('button', { name: 'Gemini 3.8 Flash渠道', exact: true }).click()

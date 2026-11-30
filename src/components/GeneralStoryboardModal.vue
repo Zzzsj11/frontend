@@ -848,6 +848,9 @@ textarea {
 .model-grid {
   margin: 12px 0 6px;
 }
+.model-grid > label {
+  min-width: 0;
+}
 .model-hint {
   margin: 0 0 12px;
   color: var(--text-secondary);

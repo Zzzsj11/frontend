@@ -385,18 +385,63 @@ label .app-select {
   display: flex;
   width: 100% !important;
 }
+.generation-model-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+}
 .generation-model-trigger {
+  display: flex;
+  width: 100%;
   min-height: 44px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
   box-sizing: border-box;
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--font-md);
+  font-weight: 400;
   line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s,
+    box-shadow 0.16s,
+    background 0.16s;
+}
+.generation-model-trigger:hover:not(:disabled),
+.generation-model-trigger[data-state='open'] {
+  border-color: var(--primary);
+  background: var(--primary-light);
+}
+.generation-model-trigger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--primary-light);
+  border-color: var(--primary);
+}
+.generation-model-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .app-select .generation-model-trigger {
   min-width: 96px;
-  padding: 9px 12px;
 }
-.generation-model-chevron svg {
+.generation-model-value {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.generation-model-chevron {
   display: block;
   flex: none;
+  color: var(--text-secondary);
+  margin-left: auto;
 }
 .generation-model-item[data-disabled] {
   opacity: 0.45;
