@@ -51,17 +51,18 @@ async def batch_progress(db, user_id, task):
             ((job.status == "running") | has_provider_task, "running"),
             else_="queued",
         )
-        # The original job has a deterministic ID bound to the line. Later user-requested versions have their own IDs.
+        # Task/line deletion soft-deletes its jobs in the same transaction. Compare the
+        # two job columns directly; joining 10,000 lines on a computed ID can turn into
+        # a quadratic nested loop before PostgreSQL has collected statistics.
         states = (
             select(bucket.label("bucket"))
-            .select_from(groups)
-            .join(line, line.project_task_id == groups.c.id)
-            .join(job, job.id == literal("job-") + line.id)
+            .select_from(job)
             .where(
-                line.deleted_at.is_(None),
+                job.project_task_id.in_(select(groups.c.id)),
                 job.user_id == user_id,
                 job.kind == "video",
                 job.deleted_at.is_(None),
+                job.id == literal("job-") + job.storyboard_line_id,
             )
         )
     else:

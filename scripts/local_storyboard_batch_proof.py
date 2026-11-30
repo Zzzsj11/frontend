@@ -110,11 +110,37 @@ async def prove():
                     response.text[:300],
                 )
             assert first.json() == retry.json()
-            progress_url = f"/api/tasks/{first.json()['tasks'][42]['taskId']}/storyboard-batch-progress"
-            progress = await client.get(progress_url, headers=owners[0])
-            progress.raise_for_status()
-            assert progress.json()["total"] == progress.json()["queued"] == 10000
-            assert progress.json()["groupCount"] == 100
+
+            async def check_progress(task_id, headers, expected_done):
+                progress_url = f"/api/tasks/{task_id}/storyboard-batch-progress"
+                begin = time.monotonic()
+                progress = await client.get(progress_url, headers=headers)
+                elapsed = time.monotonic() - begin
+                progress.raise_for_status()
+                body = progress.json()
+                assert (
+                    body["total"] == 10000
+                    and body["succeeded"] == expected_done
+                    and body["groupCount"] == 100
+                )
+                assert (
+                    body["queued"]
+                    + body["running"]
+                    + body["succeeded"]
+                    + body["failed"]
+                    == body["total"]
+                )
+                # A regression previously scanned 50M candidate pairs and took 40 seconds.
+                assert elapsed < 5, f"10k batch progress took {elapsed:.2f}s"
+                print(
+                    f"{body['kind']} progress: {elapsed:.3f}s, {len(progress.content)} bytes",
+                    flush=True,
+                )
+                return progress_url
+
+            progress_url = await check_progress(
+                first.json()["tasks"][42]["taskId"], owners[0], 0
+            )
             assert (
                 await client.get(progress_url, headers=owners[1])
             ).status_code == 404
@@ -186,6 +212,13 @@ async def prove():
             report = await verify_custom_batch(
                 client, custom_project.json()["id"], user_ids[1], owners[1]
             )
+            async with session_factory() as db:
+                task_id = await db.scalar(
+                    select(ProjectTaskModel.id)
+                    .where(ProjectTaskModel.project_id == custom_project.json()["id"])
+                    .limit(1)
+                )
+            await check_progress(task_id, owners[1], 1)
             print("Custom storyboard proof passed", report, flush=True)
     finally:
         await close_redis()
