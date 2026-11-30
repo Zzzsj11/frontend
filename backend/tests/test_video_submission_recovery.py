@@ -9,14 +9,15 @@ from conftest import TEST_DB
 
 @pytest.fixture
 def video_submission(client, monkeypatch):
-    from app import main
+    from app import main, usage_quota
     from app.jobs import jobs
 
     dispatch = AsyncMock()
     quota = AsyncMock(return_value=1)
     balance = AsyncMock(return_value={})
     monkeypatch.setattr(jobs, "dispatch", dispatch)
-    monkeypatch.setattr(main, "consume_daily_quota", quota)
+    monkeypatch.setattr(main, "consume_daily_quota", quota)  # image requests
+    monkeypatch.setattr(usage_quota, "consume_daily_quota", quota)  # video admission
     monkeypatch.setattr(main, "ensure_video_batch_balance", balance)
     project = client.post("/api/projects", json={"name": "video-replay-test"}).json()
     task = client.post(
