@@ -244,6 +244,8 @@ export const storyboardActions = {
       const line = this.lines.find((item) => item.id === job.storyboardLineId)
       if (!line) continue
       if (job.kind === 'storyboard_line') {
+        // 托管批次由当前子项目的汇总查询刷新提示词。
+        if (this.activeStoryboardConfig.serverManaged) continue
         line.generationStatus = 'running'
         line.generationJobId = job.id
         resumedGenerationJobs.add(job.id)
