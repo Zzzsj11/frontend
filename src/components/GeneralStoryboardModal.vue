@@ -121,14 +121,22 @@ const durationIsValid = computed(
     totalDuration.value >= minimumTotalDuration.value &&
     totalDuration.value <= maximumTotalDuration.value,
 )
+const scaleIsValid = computed(
+  () =>
+    [emptyShotCount.value, characterShotCount.value].every(
+      (count) => Number.isInteger(count) && count >= 0,
+    ) &&
+    totalShots.value > 0 &&
+    totalShots.value <= GENERAL_STORYBOARD_MAX_SHOTS &&
+    Number.isInteger(groupCount.value) &&
+    groupCount.value >= 1 &&
+    groupCount.value <= GENERAL_STORYBOARD_MAX_GROUPS,
+)
 const canSubmit = computed(
   () =>
     !!genre.value &&
     (!secondaryOptions.value.length || !!secondary.value) &&
-    totalShots.value > 0 &&
-    totalShots.value <= GENERAL_STORYBOARD_MAX_SHOTS &&
-    groupCount.value >= 1 &&
-    groupCount.value <= GENERAL_STORYBOARD_MAX_GROUPS &&
+    scaleIsValid.value &&
     durationIsValid.value &&
     (props.random || !castRequired.value || selectedHumanIds.value.length > 0),
 )
@@ -485,11 +493,7 @@ const submit = async () => {
           <p
             class="estimate"
             :class="{
-              invalid:
-                totalShots > GENERAL_STORYBOARD_MAX_SHOTS ||
-                groupCount < 1 ||
-                groupCount > GENERAL_STORYBOARD_MAX_GROUPS ||
-                (totalShots > 0 && !durationIsValid),
+              invalid: !scaleIsValid || !durationIsValid,
             }"
           >
             将创建 <strong>{{ groupCount }}</strong> 个子项目（最多
