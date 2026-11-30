@@ -60,16 +60,31 @@ def needs_provider_reconciliation(job) -> bool:
     if job.status != "failed" or not job.provider_task_id:
         return False
     if job.kind == "video" and job.provider == "all-in-one":
-        from .all_in_one import confirmed_failure
+        from .all_in_one import confirmed_generation_failure
 
         snapshot = job.request or {}
-        return snapshot.get("_verifiedFailureTaskId") != job.provider_task_id and not confirmed_failure(job.provider_task_id, snapshot.get("_providerTerminalResponse") or {})
+        return snapshot.get("_verifiedFailureTaskId") != job.provider_task_id and not confirmed_generation_failure(
+            job.provider_task_id, snapshot.get("_providerTerminalResponse") or {}
+        )
     error = job.error or ""
     return "核查原任务" in error or (job.kind == "image" and ("生成超过10分钟" in error or error.startswith("查询生成状态连续失败")))
 
 
 def automatic_reconciliation(job) -> bool:
-    return job.kind == "video" and job.provider == "all-in-one" and bool(job.provider_task_id) and needs_provider_reconciliation(job)
+    return (
+        job.kind == "video"
+        and job.status == "failed"
+        and (job.provider or (job.request or {}).get("_provider")) == "all-in-one"
+        and bool(job.provider_task_id or job.idempotency_key)
+        and needs_provider_reconciliation(job)
+    )
+
+
+def video_query_identity():
+    """SQL equivalent of the platform and original request identity checks."""
+    job = GenerationJobModel
+    provider = func.coalesce(func.nullif(job.provider, ""), job.request["_provider"].as_string())
+    return (provider == "all-in-one") & (func.coalesce(func.nullif(job.provider_task_id, ""), func.nullif(job.idempotency_key, "")).is_not(None))
 
 
 def public_phase(job) -> str:
@@ -782,9 +797,9 @@ class JobManager:
         key = "_providerTerminalResponse" if stage == "terminal" else "_providerSubmissionResponse"
         job.request = {**(job.request or {}), key: _redact(payload)}
         if stage == "terminal" and job.kind == "video" and job.provider == "all-in-one":
-            from .all_in_one import confirmed_failure
+            from .all_in_one import confirmed_generation_failure
 
-            if confirmed_failure(job.provider_task_id, payload):
+            if confirmed_generation_failure(job.provider_task_id, payload):
                 job.request["_verifiedFailureTaskId"] = job.provider_task_id
         async with session_factory() as session:
             model = await session.get(GenerationJobModel, job.id)

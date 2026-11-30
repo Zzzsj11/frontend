@@ -19,7 +19,7 @@
 
 Veo、Gemini 仅支持16:9/9:16。Grok多参考模式仅480P/720P，不支持首尾帧；Gemini不支持首尾帧、视频/音频参考及音频/水印开关。实际处理并发还受平台 Key、Worker、用户配额限制，目录上限不意味着一次提交500个任务。
 
-SD2.0 绑定人物时通过 person_asset_mode 和从 1 开始的 person_reference_indices 传递身份图位置，平台按所选渠道适配。参考素材使用 OSS 原图或历史 TOS 原图。
+SD2.0 绑定人物时通过 `person_asset_mode` 和从 1 开始的 `person_reference_indices` 传递身份图位置。显式选择 RunningHub 时，新请求保留 `person_asset_mode: true` 并省略索引，真人模式作用于整组参考素材。参考素材使用 OSS 原图或历史 TOS 原图。
 
 ## 用户旅程
 

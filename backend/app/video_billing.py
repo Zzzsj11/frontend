@@ -398,7 +398,10 @@ async def poll_pending_video_bills():
                     .where(
                         g.kind == "video",
                         g.provider == "all-in-one",
-                        g.status == "succeeded",
+                        or_(
+                            g.status == "succeeded",
+                            (g.status == "failed") & (g.phase == "failed") & (g.request["_verifiedFailureTaskId"].as_string() == g.provider_task_id),
+                        ),
                         g.deleted_at.is_(None),
                         g.provider_task_id.is_not(None),
                         VideoBillingRecordModel.billing_status.in_(("pending", "expired")),

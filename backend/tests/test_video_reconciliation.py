@@ -193,22 +193,21 @@ def test_optional_video_context_and_agent_costs_survive_recovery(client, recover
         ]
 
 
-@pytest.mark.parametrize("billing_status,points", [("settled", "1.75"), ("refunded", "0")])
+@pytest.mark.parametrize("billing_status,points", [("settled", "1.75"), ("refunded", "0"), ("expired", None), ("pending_reconciliation", None)])
 def test_confirmed_platform_failure_ends_reconciliation_and_retains_charge(client, recovery, billing_status, points):
     module, jid, _, query, store = recovery
-    query.return_value = {"id": "original-id", "status": "FAILED", "billing": {"status": "expired", "points": None}}
-    assert asyncio.run(module.reconcile_one(jid))["action"] == "waiting"
-    assert client.post("/api/generations/status", json={"ids": [jid]}).json()[0]["retryAllowed"] is False
-    with sqlite3.connect(TEST_DB) as db:
-        assert db.execute("SELECT billing_status FROM video_billing_records WHERE generation_job_id=?", (jid,)).fetchone() == ("expired",)
     bill = {"status": billing_status, "points": points}
     query.return_value = {"id": "original-id", "status": "FAILED", "billing": bill, "usage": {"platformBilling": bill}}
     assert asyncio.run(module.reconcile_one(jid))["action"] == "failed"
     assert asyncio.run(module.claim(jid)) is None
+    assert client.post("/api/generations/status", json={"ids": [jid]}).json()[0]["retryAllowed"] is True
     store.assert_not_awaited()
     with sqlite3.connect(TEST_DB) as db:
         assert db.execute("SELECT status,phase,reconciliation_next_at FROM generation_jobs WHERE id=?", (jid,)).fetchone() == ("failed", "failed", None)
-        assert db.execute("SELECT json_extract(raw_usage,'$.platformBilling.points') FROM token_usage_records WHERE generation_job_id=?", (jid,)).fetchone() == (points,)
+        expected_billing = {"settled": "priced", "refunded": "priced", "expired": "expired", "pending_reconciliation": "pending"}
+        assert db.execute("SELECT billing_status FROM video_billing_records WHERE generation_job_id=?", (jid,)).fetchone() == (expected_billing[billing_status],)
+        if billing_status != "pending_reconciliation":
+            assert db.execute("SELECT json_extract(raw_usage,'$.platformBilling.points') FROM token_usage_records WHERE generation_job_id=?", (jid,)).fetchone() == (points,)
 
 
 def test_legacy_accepted_failure_is_claimed_without_phase_or_matching_error(client, recovery, monkeypatch):
@@ -219,9 +218,7 @@ def test_legacy_accepted_failure_is_claimed_without_phase_or_matching_error(clie
     assert snapshot["retryAllowed"] is False
     retry = client.post("/api/generations/videos", json={**body, "request_id": "legacy-pending-new-id"})
     assert retry.status_code == 409 and jid in retry.text
-    monkeypatch.setattr(
-        "app.providers.query_provider_task", AsyncMock(return_value={"id": "original-id", "status": "FAILED", "billing": {"status": "pending_reconciliation", "points": None}})
-    )
+    monkeypatch.setattr("app.providers.query_provider_task", AsyncMock(return_value={"id": "original-id", "status": "FAILED", "requires_reconciliation": True}))
     assert asyncio.run(module.reconcile_one(jid))["action"] == "waiting"
     assert client.post("/api/generations/status", json={"ids": [jid]}).json()[0]["retryAllowed"] is False
 
@@ -239,3 +236,51 @@ def test_existing_final_failure_evidence_remains_retryable_without_provider_look
     assert client.post("/api/generations/status", json={"ids": [jid]}).json()[0]["retryAllowed"]
     assert asyncio.run(module.claim(jid)) is None
     query.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("old", "lookup_result", "action", "phase", "platform_id"),
+    [
+        (False, None, "waiting", "auto_reconciling", None),
+        (True, None, "failed", "failed", None),
+        (True, RuntimeError("network"), "deferred", "auto_reconciling", None),
+        (True, {"id": "found-id", "status": "RUNNING"}, "waiting", "auto_reconciling", "found-id"),
+        (True, {"id": "found-id", "status": "FAILED"}, "failed", "failed", "found-id"),
+        (True, {"id": "found-id", "status": "SUCCEEDED"}, "recovered", "succeeded", "found-id"),
+    ],
+)
+def test_idempotency_lookup_finds_original_or_unlocks_after_24_hours(client, recovery, monkeypatch, old, lookup_result, action, phase, platform_id):
+    module, jid, _, query, store = recovery
+    with sqlite3.connect(TEST_DB) as db:
+        db.execute("UPDATE generation_jobs SET provider=NULL,provider_task_id=NULL,idempotency_key=? WHERE id=?", (f"{jid}:video", jid))
+        if old:
+            db.execute("UPDATE generation_jobs SET created_at=datetime('now', '-24 hours', '-1 minute') WHERE id=?", (jid,))
+        owner, model = db.execute("SELECT user_id,json_extract(request, '$._providerModelId') FROM generation_jobs WHERE id=?", (jid,)).fetchone()
+    response = client.post("/api/generations/status", json={"ids": [jid]})
+    assert response.json()[0]["phase"] == "auto_reconciling"
+    lookup = AsyncMock(side_effect=lookup_result) if isinstance(lookup_result, Exception) else AsyncMock(return_value=lookup_result)
+    monkeypatch.setattr(module.all_in_one, "lookup_original_video", lookup)
+    if platform_id:
+        store.return_value["providerTaskId"] = platform_id
+    assert asyncio.run(module.reconcile_one(jid))["action"] == action
+    lookup.assert_awaited_once_with(f"{jid}:video", model, user_id=owner)
+    query.assert_not_awaited()
+    assert store.await_count == (action == "recovered")
+    response = client.post("/api/generations/status", json={"ids": [jid]}).json()[0]
+    assert response["phase"] == phase and response["retryAllowed"] == (phase != "auto_reconciling")
+    with sqlite3.connect(TEST_DB) as db:
+        assert db.execute("SELECT provider_task_id FROM generation_jobs WHERE id=?", (jid,)).fetchone() == (platform_id,)
+
+
+def test_queued_time_does_not_shorten_lookup_window(client, recovery, monkeypatch):
+    module, jid, _, _, _ = recovery
+    with sqlite3.connect(TEST_DB) as db:
+        db.execute(
+            "UPDATE generation_jobs SET provider_task_id=NULL,idempotency_key=?,created_at=datetime('now','-2 days'),started_at=CURRENT_TIMESTAMP WHERE id=?",
+            (f"{jid}:video", jid),
+        )
+    monkeypatch.setattr(module.all_in_one, "lookup_original_video", AsyncMock(return_value=None))
+    assert asyncio.run(module.reconcile_one(jid))["action"] == "waiting"
+    automatic = client.get("/api/admin/jobs", params={"status": "auto_reconciling", "q": jid}).json()["items"]
+    assert [item["phase"] for item in automatic] == ["auto_reconciling"]
+    assert client.get("/api/admin/jobs", params={"status": "manual_review", "q": jid}).json()["items"] == []

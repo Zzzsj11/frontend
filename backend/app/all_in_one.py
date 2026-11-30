@@ -169,6 +169,20 @@ async def _lookup_submission(client, request_headers, model):
     return None
 
 
+async def lookup_original_video(idempotency_key: str, model: str, *, user_id: str) -> dict[str, Any] | None:
+    """Only the platform's authenticated missing-task response is absence evidence."""
+    url = settings.all_in_one_base_url.rstrip("/") + "/v1/jobs/lookup"
+    async with httpx.AsyncClient(timeout=8) as client:
+        response = await client.get(url, params={"idempotency_key": idempotency_key}, headers=headers(user_id=user_id))
+    if response.status_code == 404 and response.json() == {"detail": "Task not found"}:
+        return None
+    response.raise_for_status()
+    body = response.json()
+    if not isinstance(body, dict) or not isinstance(body.get("id"), str) or not body["id"].strip() or body.get("kind") != "video" or body.get("model") != model:
+        raise ValueError("平台幂等键查询结果与原视频请求不一致")
+    return normalized_task(body)
+
+
 async def query_task(kind: str, task_id: str, *, user_id: str | None = None) -> dict[str, Any]:
     from .providers import _raise_for_status
 
@@ -256,7 +270,14 @@ async def generate(request: Any, job: Any) -> dict[str, Any]:
         if model != "seedance-2.0":
             raise ProviderError("人物资产模式仅支持 SD2.0")
         payload["person_asset_mode"] = True
-        payload["person_reference_indices"] = request.person_reference_indices
+        if payload.get("channel") != "runninghub":
+            payload["person_reference_indices"] = request.person_reference_indices
+        else:
+            # RunningHub applies person mode to the full reference set when indices are omitted.
+            previous = snapshot.get("_providerRequest") or {}
+            if job.idempotency_key and "person_reference_indices" in previous:
+                # Keep the original request fingerprint when replaying a pre-change submission.
+                payload["person_reference_indices"] = previous["person_reference_indices"]
     recover_image = job.kind == "image" and bool(job.idempotency_key)
     job.idempotency_key = f"{job.id}:{job.kind}"
     request_headers = headers(user_id=job.user_id, idempotency_key=job.idempotency_key)
@@ -375,10 +396,11 @@ async def _poll_until_complete(job: Any, scheduler: PlatformPolling | None) -> d
                 exc.provider = PROVIDER
                 exc.request_id = job.provider_task_id
                 raise
-        if data["status"] in {"FAILED", "CANCELLED"}:
+        if data["status"] in {"FAILED", "CANCELLED", "CANCELED", "ERROR"}:
             await jobs.record_provider_response(job, "terminal", data)
             error = ProviderError(data["failReason"] or "all in one 生成失败")
-            error.requires_reconciliation = not confirmed_failure(job.provider_task_id, data)
+            confirmed = confirmed_generation_failure if job.kind == "video" else confirmed_failure
+            error.requires_reconciliation = not confirmed(job.provider_task_id, data)
             error.usage = data.get("usage") or {}
             error.provider = PROVIDER
             error.request_id = job.provider_task_id
@@ -390,14 +412,16 @@ async def _poll_until_complete(job: Any, scheduler: PlatformPolling | None) -> d
     raise error
 
 
-def confirmed_failure(task_id, data):
-    """Only release retries on evidence for the same job and final accounting."""
-    from .image_billing import settled
-
+def confirmed_generation_failure(task_id, data):
     return (
         bool(task_id)
         and data.get("id") == task_id
         and str(data.get("status") or "").upper() in {"FAILED", "CANCELLED", "CANCELED", "ERROR"}
         and not data.get("requires_reconciliation")
-        and settled(data.get("billing") or (data.get("usage") or {}).get("platformBilling"), allow_refund=True)
     )
+
+
+def confirmed_failure(task_id, data):
+    from .image_billing import settled
+
+    return confirmed_generation_failure(task_id, data) and settled(data.get("billing") or (data.get("usage") or {}).get("platformBilling"), allow_refund=True)

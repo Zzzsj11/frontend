@@ -96,9 +96,9 @@ def test_uncertain_legacy_timeout_is_not_treated_as_safe_to_resubmit(client, vid
         )
     replay = client.post("/api/generations/videos", json={**body, "request_id": "another-intent"})
     assert replay.status_code == 409
-    assert "待人工核对" in replay.text
+    assert "自动核对" in replay.text
     active = client.get(f"/api/tasks/{body['project_task_id']}/generations/active").json()
-    assert active[0]["phase"] == "manual_review"
+    assert active[0]["phase"] == "auto_reconciling"
     assert dispatch.await_count == quota.await_count == 1
 
 

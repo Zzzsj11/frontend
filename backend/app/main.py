@@ -1141,6 +1141,7 @@ async def get_generation_status_batch(payload: GenerationStatusBatchRequest, use
                         GenerationJobModel.provider,
                         GenerationJobModel.request,
                         GenerationJobModel.provider_task_id,
+                        GenerationJobModel.idempotency_key,
                     )
                 )
                 .where(
@@ -1217,6 +1218,7 @@ async def list_active_task_generations(task_id: str, user: CurrentUser, db: Asyn
                     GenerationJobModel.provider,
                     GenerationJobModel.request,
                     GenerationJobModel.provider_task_id,
+                    GenerationJobModel.idempotency_key,
                     GenerationJobModel.created_at,
                     GenerationJobModel.provider_submitted_at,
                     GenerationJobModel.error,

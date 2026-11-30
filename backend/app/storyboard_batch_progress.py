@@ -3,7 +3,7 @@
 from fastapi import HTTPException
 from sqlalchemy import case, func, literal, select, union_all
 
-from .jobs import unverified_video_failure
+from .jobs import unverified_video_failure, video_query_identity
 from .models import GenerationJobModel, ProjectModel, ProjectTaskModel, StoryboardLineModel
 
 
@@ -45,7 +45,7 @@ async def batch_progress(db, user_id, task):
         bucket = case(
             (job.status == "succeeded", "succeeded"),
             (job.status == "cancelled", "failed"),
-            (needs_check & has_provider_task, "reconciling"),
+            (needs_check & (has_provider_task | video_query_identity()), "reconciling"),
             (needs_check, "needsReview"),
             (job.status == "failed", "failed"),
             ((job.status == "running") | has_provider_task, "running"),

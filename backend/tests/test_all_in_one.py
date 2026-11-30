@@ -298,7 +298,11 @@ async def test_seedance_uses_public_original_images_without_private_review(confi
 
 
 @pytest.mark.asyncio
-async def test_sd20_person_asset_mode_is_transmitted_with_identity_positions(configured, monkeypatch):
+@pytest.mark.parametrize(
+    ("channel", "previous_indices", "expected_indices"),
+    [(None, None, [2]), ("yinghe", None, [2]), ("runninghub", None, None), ("runninghub", [1, 2], [1, 2])],
+)
+async def test_sd20_person_asset_mode_respects_channel_and_existing_submission(configured, monkeypatch, channel, previous_indices, expected_indices):
     import json
 
     captured = []
@@ -313,14 +317,58 @@ async def test_sd20_person_asset_mode_is_transmitted_with_identity_positions(con
         monkeypatch.setattr(jobs, name, AsyncMock())
     monkeypatch.setattr(aio, "resume", AsyncMock(return_value={"ok": True}))
     request = VideoGenerationCreate(
-        model="doubao-seedance-2.0-all-in-one", prompt="synthetic", image_urls=["https://example.com/identity.png"], person_asset_mode=True, person_reference_indices=[1]
+        model="doubao-seedance-2.0-all-in-one",
+        prompt="synthetic",
+        image_urls=["https://example.com/scene.png", "https://example.com/identity.png"],
+        person_asset_mode=True,
+        person_reference_indices=[2],
     )
-    job = Job(id="person-assets-contract", kind="video", user_id="owner", request={"_providerModelId": "seedance-2.0"})
+    snapshot = {"_providerModelId": "seedance-2.0", "channel": channel}
+    if previous_indices is not None:
+        snapshot["_providerRequest"] = {"person_reference_indices": previous_indices}
+    job = Job(
+        id="person-assets-contract",
+        kind="video",
+        user_id="owner",
+        request=snapshot,
+        idempotency_key="person-assets-contract:video" if previous_indices is not None else None,
+    )
     await aio.generate(request, job)
     assert captured[0]["images"] == request.image_urls
+    assert captured[0].get("channel") == channel
     assert captured[0]["person_asset_mode"] is True
-    assert captured[0]["person_reference_indices"] == [1]
+    assert ("person_reference_indices" in captured[0]) == (expected_indices is not None)
+    assert captured[0].get("person_reference_indices") == expected_indices
     assert "private_asset_review" not in captured[0] and "real_person_mode" not in captured[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (404, {"detail": "Task not found"}, None),
+        (404, {"detail": "Not Found"}, httpx.HTTPStatusError),
+        (503, {"detail": "Task not found"}, httpx.HTTPStatusError),
+        (200, {"id": "found", "kind": "video", "model": "seedance-2.0", "status": "running"}, "found"),
+        (200, {"id": "other", "kind": "video", "model": "other"}, ValueError),
+    ],
+)
+async def test_video_lookup_distinguishes_missing_job_from_unverified_response(configured, monkeypatch, status, body, expected):
+    def handle(request):
+        assert request.method == "GET" and request.url.path == "/v1/jobs/lookup"
+        assert request.url.params["idempotency_key"] == "original:video"
+        assert request.headers["X-User-Id"] == "owner"
+        return httpx.Response(status, json=body)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(aio.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(aio, "settings", dataclasses.replace(aio.settings, all_in_one_system_key=True))
+    if isinstance(expected, type):
+        with pytest.raises(expected):
+            await aio.lookup_original_video("original:video", "seedance-2.0", user_id="owner")
+    else:
+        result = await aio.lookup_original_video("original:video", "seedance-2.0", user_id="owner")
+        assert (result or {}).get("id") == expected
 
 
 @pytest.mark.asyncio

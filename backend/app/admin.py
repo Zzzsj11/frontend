@@ -23,8 +23,8 @@ from .database import database_session
 from .general_outline_comparison import compare_general_outlines
 from .generation_constraints import GENERAL_STORYBOARD_MAX_SHOTS
 from .generation_timing import generation_elapsed_seconds
+from .jobs import automatic_reconciliation, needs_provider_reconciliation, public_phase, unverified_video_failure, video_query_identity
 from .jobs import jobs as job_manager
-from .jobs import needs_provider_reconciliation
 from .kling import ASPECT_RATIOS as KLING_ASPECT_RATIOS
 from .kling import IMAGE_TYPES as KLING_IMAGE_TYPES
 from .kling import MAX_DURATION as KLING_MAX_DURATION
@@ -456,12 +456,17 @@ async def jobs(
     conditions = [GenerationJobModel.deleted_at.is_(None)]
     if kind in {"image", "video"}:
         conditions.append(GenerationJobModel.kind == kind)
-    if status == "manual_review":
+    review_phase = GenerationJobModel.phase.in_(("manual_review", "auto_reconciling"))
+    auto_review = (GenerationJobModel.kind == "video") & (GenerationJobModel.status == "failed") & video_query_identity() & (review_phase | unverified_video_failure())
+    if status == "auto_reconciling":
+        conditions.append(auto_review)
+    elif status == "manual_review":
         conditions.append(
             or_(
-                GenerationJobModel.phase == "manual_review",
+                review_phase,
                 (GenerationJobModel.status == "failed") & GenerationJobModel.provider_task_id.isnot(None) & GenerationJobModel.error.contains("核查原任务"),
             )
+            & ~func.coalesce(auto_review, False)
         )
     elif status:
         conditions.append(GenerationJobModel.status == status)
@@ -493,7 +498,7 @@ async def jobs(
             "kind": j.kind,
             "status": j.status,
             "progress": j.progress,
-            "phase": "manual_review" if needs_provider_reconciliation(j) else j.phase,
+            "phase": public_phase(j),
             "workerId": j.worker_id,
             "provider": j.provider,
             "providerTaskId": j.provider_task_id,
@@ -533,6 +538,7 @@ async def release_job_review(job_id: str, payload: ReleaseReviewIn, request: Req
     before = {"phase": job.phase, "error": job.error}
     job.phase = "failed"
     job.error = "平台未受理，人工核查已解除限制，可重新生成"
+    job.worker_id = job.lease_expires_at = job.reconciliation_next_at = None
     job.request = {**(job.request or {}), "_manualResolution": {"reason": payload.reason.strip(), "actor": user.id, "resolvedAt": utcnow().isoformat(), "before": before}}
     job.updated_at = utcnow()
     await audit(db, request, user, "job.release_review", "generation_job", job.id, before, job.request["_manualResolution"])
@@ -548,14 +554,10 @@ async def sync_generation_job(job_id: str, request: Request, user: CurrentUser, 
     model = await db.get(GenerationJobModel, job_id)
     if not model or model.deleted_at is not None:
         raise HTTPException(404, "任务不存在")
-    if not model.provider_task_id:
-        raise HTTPException(422, "该任务没有供应商任务ID，无法同步")
     try:
         validate_media_job_source(model)
     except ProviderError as exc:
         raise HTTPException(422, str(exc)) from exc
-    from .jobs import automatic_reconciliation
-
     if model.kind == "image" and model.provider == "all-in-one" and model.status == "succeeded":
         from .image_billing import refresh_image_bill
 
@@ -573,6 +575,8 @@ async def sync_generation_job(job_id: str, request: Request, user: CurrentUser, 
         await audit(db, request, user, "job.sync", "generation_job", job_id, after=result)
         await db.commit()
         return result
+    if not model.provider_task_id:
+        raise HTTPException(422, "该任务没有供应商任务ID，无法同步")
     if (settings.job_execution_mode == "worker" or model.worker_id) and model.status in {"queued", "running"}:
         # Only the worker pool claims live and expired leases; the API never borrows its worker_id.
         from .redis_store import notify_worker
@@ -595,11 +599,12 @@ async def sync_generation_job(job_id: str, request: Request, user: CurrentUser, 
     succeeded = provider_status in {"SUCCESS", "SUCCEEDED", "SUCCEED", "COMPLETED", "READY"}
     failed = provider_status in {"FAILED", "CANCELLED", "CANCELED", "ERROR", "REQUEST MODERATED", "CONTENT MODERATED"} or "FAIL" in provider_status
     action = "unchanged"
-    from .all_in_one import confirmed_failure
+    from .all_in_one import confirmed_failure, confirmed_generation_failure
 
     if model.provider == "all-in-one" and model.kind == "video" and data.get("id") != model.provider_task_id:
         raise HTTPException(502, "平台响应与原工单 ID 不一致")
-    if failed and model.provider == "all-in-one" and not confirmed_failure(model.provider_task_id, data):
+    confirmed = confirmed_generation_failure if model.kind == "video" else confirmed_failure
+    if failed and model.provider == "all-in-one" and not confirmed(model.provider_task_id, data):
         await db.refresh(model, with_for_update=True)
         if model.status != "succeeded" and not model.worker_id and (model.request or {}).get("_verifiedFailureTaskId") != model.provider_task_id:
             from .jobs import record_media_usage
