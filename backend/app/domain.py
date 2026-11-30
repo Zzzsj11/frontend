@@ -97,6 +97,7 @@ from .storyboard_batch import (
     random_video_templates,
     validate_batch_attribution,
 )
+from .storyboard_batch_progress import batch_progress
 from .storyboard_options import load_general_storyboard_options, resolve_genre_cast_policy
 from .storyboard_prompt import (
     PROMPT_VERSION,
@@ -609,7 +610,7 @@ async def delete_project(project_id: str, user: CurrentUser, db: AsyncSession = 
 async def create_task(project_id: str, payload: TaskCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
     await owned_project(db, user.id, project_id)
     data = payload.model_dump()
-    for server_field in ("creationRequestDigest", "serverManaged"):
+    for server_field in ("creationRequestDigest", "creationBatchId", "serverManaged"):
         data["storyboard_config"].pop(server_field, None)
     item = ProjectTaskModel(id=uid("task"), project_id=project_id, **data)
     db.add(item)
@@ -723,7 +724,7 @@ async def create_general_storyboard(
         from .custom_storyboard import enqueue_custom_outline, reserve_custom_batch_quota
 
         text_models = await reserve_custom_batch_quota(db, user, payload.group_count, total)
-        config.update(serverManaged=True, creationRequestDigest=batch.digest)
+        config.update(serverManaged=True, creationRequestDigest=batch.digest, creationBatchId=batch.id)
     results = []
     for group_index in range(payload.group_count):
         title = title_base if payload.group_count == 1 else f"{title_base}-{group_index + 1:02d}"
@@ -843,7 +844,7 @@ async def create_random_general_storyboard(
         "outlineSkipped": True,
     }
     if compact:
-        config.update(serverManaged=True, creationRequestDigest=batch.digest)
+        config.update(serverManaged=True, creationRequestDigest=batch.digest, creationBatchId=batch.id)
     results = []
     # Evenly distribute empty shots across the timeline instead of placing all
     # environment shots at the beginning.
@@ -916,6 +917,12 @@ async def create_random_general_storyboard(
     if compact:
         await dispatch_random_batch(job_ids, templates[0])
     return creation_response(results, compact)
+
+
+@router.get("/tasks/{task_id}/storyboard-batch-progress")
+async def get_storyboard_batch_progress(task_id: str, user: CurrentUser, db: AsyncSession = Db) -> dict:
+    task = await owned_task(db, user.id, task_id)
+    return await batch_progress(db, user.id, task)
 
 
 @router.get("/tasks/{task_id}")
@@ -1054,7 +1061,7 @@ async def update_task(task_id: str, payload: TaskUpdate, user: CurrentUser, db: 
     if "storyboard_config" in changes:
         await db.refresh(item, with_for_update=True)
         submitted = dict(changes["storyboard_config"] or {})
-        for server_field in ("creationRequestDigest", "serverManaged"):
+        for server_field in ("creationRequestDigest", "creationBatchId", "serverManaged"):
             submitted.pop(server_field, None)
         changes["storyboard_config"] = {**(item.storyboard_config or {}), **submitted}
     for key, value in changes.items():

@@ -459,6 +459,8 @@ class JobManager:
                     capacity = video_capacity(db, job.id, pool, limit) if job.kind == "video" else durable_pool_available(db, pool, limit, job.id)
                     if await capacity:
                         row = await db.get(GenerationJobModel, job.id, with_for_update=True)
+                        if job.worker_id and (not row or row.worker_id != job.worker_id):
+                            raise JobExpiredError("工单执行权已转移")
                         if not row or row.status not in {"queued", "running"}:
                             raise JobExpiredError("工单已终止")
                         row.status, row.phase = "running", "claimed"

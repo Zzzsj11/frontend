@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 
 from .agent_attribution import current_agent_attribution, current_test_run_id, require_generation_attribution
 from .config import settings
@@ -51,6 +51,7 @@ def creation_response(results, compact):
 class StoryboardBatch:
     task_ids: list[str]
     digest: str
+    id: str
     project_id: str
     kind: str
 
@@ -73,7 +74,7 @@ class StoryboardBatch:
         namespace = uuid.uuid5(uuid.NAMESPACE_URL, f"mv/storyboard/{user_id}/{project_id}/{kind}")
         batch_id = uuid.uuid5(namespace, key)
         task_ids = ["task-" + uuid.uuid5(batch_id, str(i)).hex for i in range(payload.group_count)]
-        return cls(task_ids, hashlib.sha256(payload.model_dump_json().encode()).hexdigest(), project_id, kind)
+        return cls(task_ids, hashlib.sha256(payload.model_dump_json().encode()).hexdigest(), batch_id.hex, project_id, kind)
 
     async def replay(self, db):
         scope = select(ProjectTaskModel).where(ProjectTaskModel.project_id == self.project_id, ProjectTaskModel.storyboard_type == self.kind)
@@ -149,7 +150,7 @@ async def insert_random_videos(db, user_id, task, lines, templates):
         }
         rows.append(
             {
-                "id": "job-" + uuid.uuid4().hex,
+                "id": "job-" + line.id,
                 "kind": "video",
                 "user_id": user_id,
                 "project_id": task.project_id,
@@ -182,9 +183,26 @@ async def dispatch_inline_videos(job_ids):
 
     async def run_pending():
         for job_id in remaining:
-            async with session_factory() as db:
-                row = await db.get(GenerationJobModel, job_id)
-                if row is None or row.status != "queued" or row.deleted_at or row.provider_task_id or row.idempotency_key:
+            # Fence simultaneous inline startup recovery. Ownership may transfer while the
+            # job is completely unsubmitted; the running transition and provider submission
+            # both check this token before an external call can be made.
+            owner = "inline-batch-" + uuid.uuid4().hex
+            async with session_factory.begin() as db:
+                row = await db.scalar(
+                    update(GenerationJobModel)
+                    .where(
+                        GenerationJobModel.id == job_id,
+                        GenerationJobModel.kind == "video",
+                        GenerationJobModel.status == "queued",
+                        GenerationJobModel.phase == "queued",
+                        GenerationJobModel.deleted_at.is_(None),
+                        GenerationJobModel.provider_task_id.is_(None),
+                        GenerationJobModel.idempotency_key.is_(None),
+                    )
+                    .values(worker_id=owner)
+                    .returning(GenerationJobModel)
+                )
+                if row is None:
                     continue
                 job = jobs._from_model(row)
             await jobs.run_claimed(job, _runner(job))

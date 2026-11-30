@@ -110,6 +110,14 @@ async def prove():
                     response.text[:300],
                 )
             assert first.json() == retry.json()
+            progress_url = f"/api/tasks/{first.json()['tasks'][42]['taskId']}/storyboard-batch-progress"
+            progress = await client.get(progress_url, headers=owners[0])
+            progress.raise_for_status()
+            assert progress.json()["total"] == progress.json()["queued"] == 10000
+            assert progress.json()["groupCount"] == 100
+            assert (
+                await client.get(progress_url, headers=owners[1])
+            ).status_code == 404
             assert len(first.json()["tasks"]) == len(first.json()["lines"]) == 100
             assert len(first.content) < 512_000, len(first.content)
             assert (
