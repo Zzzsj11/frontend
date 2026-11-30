@@ -833,15 +833,15 @@ def test_random_general_storyboard_creates_ten_child_tasks_concurrently(client) 
     assert all(len(task["lines"]) == 2 for task in result["tasks"])
 
 
-def test_general_storyboard_rejects_more_than_thirty_shots(client) -> None:
+def test_general_storyboard_rejects_more_than_one_hundred_shots(client) -> None:
     project = client.post("/api/projects", json={"name": "Too many shots"}).json()
     response = client.post(
         f"/api/projects/{project['id']}/storyboards/general/random",
         json={
             "genre": "流行歌曲",
             "empty_shot_count": 4,
-            "character_shot_count": 27,
-            "total_duration": 310,
+            "character_shot_count": 97,
+            "total_duration": 1010,
         },
     )
     assert response.status_code == 422
