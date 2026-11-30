@@ -376,7 +376,7 @@ def _runner(job: Job):
     raise RuntimeError(f"unsupported worker job kind: {job.kind}")
 
 
-async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency: int, queue: str = "") -> None:
+async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency: int, queue: str = "", *, stop: asyncio.Event | None = None) -> None:
     validate_runtime_security()
     await init_database()
     worker_id = f"worker-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -398,10 +398,12 @@ async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency:
     resumed, failed = await _recover_stale(kinds, providers, queue)
     if resumed or failed:
         logger.warning("recovered stale jobs: resumed=%s failed=%s", resumed, failed)
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for name in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(name, stop.set)
+    standalone = stop is None
+    if stop is None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for name in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(name, stop.set)
     active: set[asyncio.Task] = set()
     owned = {}
 
@@ -561,12 +563,14 @@ async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency:
         await update_instance("drained")
         instance_heartbeat_task.cancel()
         await asyncio.gather(instance_heartbeat_task, return_exceptions=True)
-        await close_redis()
+        if standalone:
+            await close_redis()
         all_in_one._worker_polling.reset(polling_token)
         all_in_one._video_traffic.reset(traffic_token)
         all_in_one._poll_client.reset(client_token)
         await poll_client.aclose()
-        await close_database()
+        if standalone:
+            await close_database()
 
 
 def main() -> None:

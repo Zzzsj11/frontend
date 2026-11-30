@@ -716,12 +716,11 @@ async def create_general_storyboard(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     config["total_duration"] = sum(durations)
-    outlines = []
     text_models = None
     humans_by_id = {human.id: human for human in visible}
     selected_humans = [humans_by_id[cast_id] for cast_id in cast_ids]
     if compact:
-        from .custom_storyboard import enqueue_custom_outline, reserve_custom_batch_quota
+        from .custom_storyboard import enqueue_custom_outline, reserve_custom_batch_quota, wake_managed_storyboard
 
         text_models = await reserve_custom_batch_quota(db, user, payload.group_count, total)
         config.update(serverManaged=True, creationRequestDigest=batch.digest, creationBatchId=batch.id)
@@ -766,7 +765,7 @@ async def create_general_storyboard(
             db.add(line)
             group_lines.append(line)
         if compact:
-            outlines.append(await enqueue_custom_outline(db, task, user, selected_humans, [line.id for line in group_lines], text_models))
+            await enqueue_custom_outline(db, task, user, selected_humans, [line.id for line in group_lines], text_models)
         results.append(
             {
                 "taskId": task.id,
@@ -780,8 +779,8 @@ async def create_general_storyboard(
             }
         )
     await db.commit()
-    for index, job in enumerate(outlines):
-        await jobs.dispatch(job, run_storyboard_job, wake=index == 0)
+    if compact:
+        await wake_managed_storyboard("general_outline")
     return creation_response(results, compact)
 
 
@@ -2773,6 +2772,7 @@ async def _enqueue_storyboard_line(db, task, line, lines, force, user, *, prepai
             "allowed_humans": allowed_humans,
             "context_hash": context_hash,
             "_provider": "internal",
+            **({"_managedStoryboard": True} if prepaid_selection is not None else {}),
         },
         user_id=user.id,
         project_id=task.project_id,

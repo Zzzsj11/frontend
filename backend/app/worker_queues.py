@@ -9,6 +9,7 @@ VIDEO_POOLS = {
     "video:seedance": "all-in-one:doubao-seedance-2.0",
 }
 VIDEO_QUEUES = (*VIDEO_POOLS, "video:other")
+MANAGED_STORYBOARD_QUEUE = "storyboard:managed"
 
 
 def pool_name(request):
@@ -42,7 +43,9 @@ def queue_conditions(kinds, providers, queue):
     conditions = [JobRow.kind.in_(kinds)]
     if providers:
         conditions.append(func.coalesce(JobRow.request["_provider"].as_string(), "internal").in_(providers))
-    if queue == "video:other":
+    if queue == MANAGED_STORYBOARD_QUEUE:
+        conditions.append(JobRow.request["_managedStoryboard"].as_boolean().is_(True))
+    elif queue == "video:other":
         conditions.append(pool_column().not_in(VIDEO_POOLS.values()))
     elif queue:
         conditions.append(pool_column() == VIDEO_POOLS[queue])

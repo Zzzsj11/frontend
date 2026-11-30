@@ -988,6 +988,7 @@ async def recover_stale_storyboard_generation() -> None:
                     await session.execute(
                         select(GenerationJobModel).where(
                             GenerationJobModel.kind == "storyboard_line",
+                            GenerationJobModel.request["_managedStoryboard"].as_boolean().is_not(True),
                             GenerationJobModel.status.in_(("queued", "running")),
                             GenerationJobModel.deleted_at.is_(None),
                             GenerationJobModel.updated_at < cutoff,
@@ -1010,6 +1011,17 @@ async def recover_stale_storyboard_generation() -> None:
                     job.status = "failed"
                     job.error = "上次生成中断，可重新生成"
                     job.finished_at = utcnow()
+            leased_managed_line = (
+                select(GenerationJobModel.id)
+                .where(
+                    GenerationJobModel.storyboard_line_id == StoryboardLineModel.id,
+                    GenerationJobModel.kind == "storyboard_line",
+                    GenerationJobModel.request["_managedStoryboard"].as_boolean().is_(True),
+                    GenerationJobModel.status.in_(("queued", "running")),
+                    GenerationJobModel.deleted_at.is_(None),
+                )
+                .exists()
+            )
             await session.execute(
                 update(StoryboardLineModel)
                 .where(
@@ -1017,6 +1029,7 @@ async def recover_stale_storyboard_generation() -> None:
                     StoryboardLineModel.deleted_at.is_(None),
                     StoryboardLineModel.updated_at < cutoff,
                     ~StoryboardLineModel.id.in_(replayable_line_ids) if replayable_line_ids else True,
+                    ~leased_managed_line,
                 )
                 .values(generation_status="pending", generation_error="上次生成中断，已恢复等待队列")
             )

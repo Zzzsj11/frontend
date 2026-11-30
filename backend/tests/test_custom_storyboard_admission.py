@@ -4,6 +4,7 @@ from uuid import uuid4
 from sqlalchemy import func, select
 
 from app import custom_storyboard, domain
+from app.custom_storyboard import serve as run_custom_service
 from app.database import session_factory
 from app.jobs import jobs
 from app.models import DailyUsageQuotaModel, GenerationJobModel, ProjectTaskModel
@@ -82,3 +83,93 @@ async def test_custom_groups_advance_from_durable_manifests_without_browser(clie
 def test_hundred_shot_duration_plan_respects_steps_and_ties():
     assert exact_durations(1470, 100, {"durations": {"min": 2, "max": 30}}) == [15] * 70 + [14] * 30
     assert exact_durations(605, 100, {"durationOptions": [4, 6, 8]}) == [8] * 2 + [6] * 98
+
+
+async def test_inline_recovery_only_reclaims_managed_outlines_after_lease_expires(client):
+    from datetime import timedelta
+
+    from app.models import utcnow
+    from app.worker import _claim, _recover_stale
+    from app.worker_queues import MANAGED_STORYBOARD_QUEUE
+
+    provider = f"custom-lease-fixture-{uuid4()}"
+    legacy, managed = (str(uuid4()) for _ in range(2))
+    async with session_factory.begin() as db:
+        db.add_all(
+            [
+                GenerationJobModel(id=legacy, kind="general_outline", request={"_provider": provider}),
+                GenerationJobModel(id=managed, kind="general_outline", request={"_provider": provider, "_managedStoryboard": True}),
+            ]
+        )
+    kinds, providers = ("general_outline",), (provider,)
+    first = await _claim(kinds, providers, "first", MANAGED_STORYBOARD_QUEUE)
+    assert first.id == managed and first.worker_id == "first"
+    assert await _claim(kinds, providers, "second", MANAGED_STORYBOARD_QUEUE) is None
+    assert await _recover_stale(kinds, providers, MANAGED_STORYBOARD_QUEUE) == (0, 0)
+    async with session_factory.begin() as db:
+        row = await db.get(GenerationJobModel, managed)
+        row.lease_expires_at = utcnow() - timedelta(seconds=1)
+    assert await _recover_stale(kinds, providers, MANAGED_STORYBOARD_QUEUE) == (1, 0)
+    recovered = await _claim(kinds, providers, "second", MANAGED_STORYBOARD_QUEUE)
+    assert recovered.id == managed and recovered.worker_id == "second" and recovered.attempt == 2
+    async with session_factory.begin() as db:
+        assert (await db.get(GenerationJobModel, legacy)).status == "queued"
+        for job_id in (legacy, managed):
+            (await db.get(GenerationJobModel, job_id)).deleted_at = utcnow()
+
+
+async def test_embedded_worker_starts_committed_custom_outline_and_prompt_after_restart(client, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+
+    from app import worker
+
+    monkeypatch.setattr(worker, "settings", replace(worker.settings, worker_poll_seconds=0.05))
+    shot = {
+        "index": 0,
+        "shotType": "empty",
+        "outlineScene": "山中",
+        "outlineShot": "日出",
+        "requiredCharacterIds": [],
+        "intent": "建立",
+        "characterAction": "无人",
+        "emotionalFocus": "平静",
+        "cameraPurpose": "广角",
+    }
+    outline = AsyncMock(return_value={"shots": [shot], "usageRecords": []})
+    prompt = AsyncMock(return_value={"scenePrompt": "山中", "shotPrompt": "日出", "digitalHumanIds": [], "usage": {}})
+    monkeypatch.setattr(domain, "generate_general_story_outline", outline)
+    monkeypatch.setattr(domain, "generate_storyboard_line", prompt)
+    project = client.post("/api/projects", json={"name": "冷启动分镜"}).json()
+    response = client.post(
+        f"/api/projects/{project['id']}/storyboards/general?compact=true",
+        headers={"Idempotency-Key": uuid4().hex},
+        json={
+            "genre": "流行歌曲",
+            "season": "秋",
+            "gender": "女",
+            "age_group": "青年",
+            "visual_style": "写实",
+            "empty_shot_count": 1,
+            "character_shot_count": 0,
+            "total_duration": 5,
+        },
+    )
+    assert response.status_code == 201
+    task_id = response.json()["taskId"]
+    # The testclient's normal monitor is disabled. Start the real embedded Worker
+    # only after the original request has returned and its notification is gone.
+    monitor = asyncio.create_task(run_custom_service())
+    try:
+        async with asyncio.timeout(20):
+            while True:
+                async with session_factory() as db:
+                    if (await db.get(ProjectTaskModel, task_id)).status == "ready":
+                        break
+                if monitor.done():
+                    await monitor
+                await asyncio.sleep(0.15)
+        assert (outline.await_count, prompt.await_count) == (1, 1)
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)

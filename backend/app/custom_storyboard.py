@@ -9,11 +9,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .agent_attribution import attribution_context
+from .config import settings
 from .database import session_factory
 from .generation_preferences import snapshot_text_selection
 from .jobs import Job, jobs
 from .models import DigitalHumanModel, GenerationJobModel, ProjectModel, ProjectTaskModel, StoryboardLineModel, UserModel, utcnow
+from .redis_store import notify_worker
 from .usage_quota import consume_daily_quota
+from .worker_queues import MANAGED_STORYBOARD_QUEUE
 
 logger = logging.getLogger(__name__)
 PROMPT_ADMISSION_LIMIT = 100
@@ -36,6 +39,7 @@ async def enqueue_custom_outline(db: AsyncSession, task: ProjectTaskModel, user:
         {
             "_provider": "internal",
             "selected_humans": [_identity_only_human(human) for human in humans],
+            "_managedStoryboard": True,
             "initialLinesPending": True,
             "initialLineIds": line_ids,
             "initialLineModel": text_models["line"],
@@ -58,7 +62,7 @@ def pending_outlines():
 
 async def admit_custom_lines(user_id: str) -> int:
     """Atomically consume one slice of an original server-issued outline manifest."""
-    from .domain import _enqueue_storyboard_line, _running_line_count, run_storyboard_job
+    from .domain import _enqueue_storyboard_line, _running_line_count
 
     row = GenerationJobModel
     admitted = []
@@ -66,7 +70,7 @@ async def admit_custom_lines(user_id: str) -> int:
         user = await db.scalar(select(UserModel).where(UserModel.id == user_id, UserModel.deleted_at.is_(None), UserModel.status == "active").with_for_update())
         if user is None:
             return 0
-        parent = await db.scalar(pending_outlines().where(row.user_id == user_id, row.status == "succeeded").order_by(row.created_at, row.id).limit(1).with_for_update())
+        parent = await db.scalar(pending_outlines().where(row.user_id == user_id, row.status == "succeeded").order_by(row.created_at, row.id).limit(1))
         if parent is None:
             return 0
         task = await db.scalar(
@@ -81,6 +85,11 @@ async def admit_custom_lines(user_id: str) -> int:
             )
             .with_for_update(of=ProjectTaskModel)
         )
+        # Deletion locks the task before its jobs. The user lock serializes
+        # manifest selection; lock the job only after taking the task lock.
+        await db.refresh(parent, with_for_update=True)
+        if parent.deleted_at is not None:
+            return 0
         request = dict(parent.request)
         remaining = set(request["initialLineIds"])
         if task is None:
@@ -103,12 +112,36 @@ async def admit_custom_lines(user_id: str) -> int:
                     job = await _enqueue_storyboard_line(db, task, line, lines, False, user, prepaid_selection=request["initialLineModel"])
                     admitted.append(job)
         parent.request = {**request, "initialLineIds": sorted(remaining), "initialLinesPending": bool(remaining)}
-    for index, job in enumerate(admitted):
-        await jobs.dispatch(job, run_storyboard_job, wake=index == 0)
+    if admitted:
+        await wake_managed_storyboard("storyboard_line")
     return len(admitted)
 
 
+async def wake_managed_storyboard(kind: str) -> None:
+    queue = kind if settings.job_execution_mode == "worker" else MANAGED_STORYBOARD_QUEUE
+    await notify_worker(queue)
+
+
 async def serve() -> None:
+    if settings.job_execution_mode == "worker":
+        await _admission_loop()
+        return
+
+    # The API owns local inline execution. Use the same durable claim/heartbeat
+    # protocol as the remote worker so committed work survives a process crash.
+    from .worker import serve as serve_worker
+
+    stop = asyncio.Event()
+    async with asyncio.TaskGroup() as tasks:
+        worker = tasks.create_task(serve_worker(("general_outline", "storyboard_line"), (), settings.text_generation_concurrency, MANAGED_STORYBOARD_QUEUE, stop=stop))
+        try:
+            await _admission_loop()
+        finally:
+            stop.set()
+            await worker
+
+
+async def _admission_loop() -> None:
     """Resume committed manifests after API restarts; Workers own actual model execution."""
     while True:
         try:
