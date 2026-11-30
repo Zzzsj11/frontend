@@ -1102,6 +1102,10 @@ async def test_recover_stale_jobs_resumes_recent_and_fails_orphans(client) -> No
         connection.close()
 
     _insert_job("job-orphan", status="running")
+    _insert_job("job-interrupted-submit", kind="video", status="running")
+    with sqlite3.connect(TEST_DB) as connection:
+        connection.execute("UPDATE generation_jobs SET phase = 'submitting_provider' WHERE id = 'job-interrupted-submit'")
+
     _insert_job("job-expired", status="running", provider_task_id="pt-old", created_at=datetime.now(timezone.utc) - timedelta(hours=3))
     _insert_job("job-resumable", status="running", provider_task_id="pt-new")
 
@@ -1112,7 +1116,8 @@ async def test_recover_stale_jobs_resumes_recent_and_fails_orphans(client) -> No
         return {"ok": True}
 
     result = await job_manager.recover_stale_jobs(fake_runner)
-    assert result == {"resumed": 1, "failed": 2}
+    assert result == {"resumed": 1, "failed": 3}
+    assert "核查原任务" in _job_row("job-interrupted-submit")["error"]
     for _ in range(100):
         if _job_row("job-resumable")["status"] == "succeeded":
             break

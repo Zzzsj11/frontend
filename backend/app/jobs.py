@@ -933,7 +933,11 @@ class JobManager:
                     to_resume.append(self._from_model(model))
                     continue
                 model.status = "failed"
-                model.error = "生成任务已过期，请重新生成" if model.provider_task_id else "服务重启导致任务中断，请重新生成"
+                if model.kind == "video" and not model.provider_task_id and (model.phase == "submitting_provider" or model.idempotency_key):
+                    model.phase = "manual_review"
+                    model.error = "服务重启时视频提交结果不确定，请核查原任务"
+                else:
+                    model.error = "生成任务已过期，请重新生成" if model.provider_task_id else "服务重启导致任务中断，请重新生成"
                 model.finished_at = utcnow()
                 stale_failed.append(self._from_model(model))
             await session.commit()
