@@ -83,11 +83,14 @@ def test_parallel_lite_then_full_reuses_passed_native_gates_and_preserves_output
 @pytest.mark.parametrize("change_source", [False, True])
 def test_failure_or_midrun_edit_invalidates_success(checkout, monkeypatch, change_source):
     calls = []
+    lanes_started = Barrier(2)
     real = subprocess.run
 
     def invoke(cmd, **kwargs):
         if cmd[0] != "make":
             return real(cmd, **kwargs)
+        if cmd[1] in {"lint-backend", "lint-frontend"}:
+            lanes_started.wait(timeout=5)
         if cmd[1] == "lint-backend":
             if change_source:
                 (checkout / "Makefile").write_text("edited while testing")
