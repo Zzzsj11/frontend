@@ -8,12 +8,12 @@ import tempfile
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import case, func, or_, select, update
@@ -88,6 +88,15 @@ from .schemas import (
 )
 from .storage import download_public_url_to_path, get_storage, is_user_owned_tos_url, safe_key
 from .story_bible import STORY_BIBLE_VERSION, build_ass_story_bible, build_general_story_bible, exact_durations
+from .storyboard_batch import (
+    StoryboardBatch,
+    creation_line,
+    creation_response,
+    dispatch_random_batch,
+    insert_random_videos,
+    random_video_templates,
+    validate_batch_attribution,
+)
 from .storyboard_options import load_general_storyboard_options, resolve_genre_cast_policy
 from .storyboard_prompt import (
     PROMPT_VERSION,
@@ -99,7 +108,7 @@ from .storyboard_prompt import (
     regenerate_ass_scene_segment,
 )
 from .token_usage import add_llm_call_log, add_token_usage, normalize_usage
-from .usage_quota import consume_daily_quota
+from .usage_quota import consume_daily_quota, reserve_video_admission
 from .video_prompt_policy import append_shot_quality_requirements
 
 router = APIRouter(prefix="/api")
@@ -599,7 +608,10 @@ async def delete_project(project_id: str, user: CurrentUser, db: AsyncSession = 
 @router.post("/projects/{project_id}/tasks", status_code=201)
 async def create_task(project_id: str, payload: TaskCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
     await owned_project(db, user.id, project_id)
-    item = ProjectTaskModel(id=uid("task"), project_id=project_id, **payload.model_dump())
+    data = payload.model_dump()
+    for server_field in ("creationRequestDigest", "serverManaged"):
+        data["storyboard_config"].pop(server_field, None)
+    item = ProjectTaskModel(id=uid("task"), project_id=project_id, **data)
     db.add(item)
     await db.commit()
     await db.refresh(item)
@@ -623,9 +635,10 @@ async def _create_general_task(
     overall_prompt: str,
     config: dict,
     cast_ids: list[str],
+    task_id: str | None = None,
 ) -> ProjectTaskModel:
     task = ProjectTaskModel(
-        id=uid("task"),
+        id=task_id or uid("task"),
         project_id=project_id,
         title=title,
         storyboard_type=storyboard_type,
@@ -651,9 +664,22 @@ def _validate_video_selection(model: AiModelModel, ratio: str, resolution: str) 
         raise HTTPException(422, "所选视频模型不支持当前画幅或清晰度")
 
 
-@router.post("/projects/{project_id}/storyboards/general", status_code=201)
-async def create_general_storyboard(project_id: str, payload: GeneralStoryboardCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
+@router.post("/projects/{project_id}/storyboards/general", status_code=201, dependencies=[Depends(validate_batch_attribution)])
+async def create_general_storyboard(
+    project_id: str,
+    payload: GeneralStoryboardCreate,
+    user: CurrentUser,
+    db: AsyncSession = Db,
+    compact: bool = False,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> dict:
     await owned_project(db, user.id, project_id)
+    batch = None
+    if compact:
+        batch = await StoryboardBatch.begin(db, user.id, project_id, "general", idempotency_key, payload)
+        existing = await batch.replay(db)
+        if existing:
+            return existing
     for code, modality in [(payload.image_model, "image"), (payload.video_model, "video")]:
         model = (
             await db.execute(
@@ -689,6 +715,15 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     config["total_duration"] = sum(durations)
+    outlines = []
+    text_models = None
+    humans_by_id = {human.id: human for human in visible}
+    selected_humans = [humans_by_id[cast_id] for cast_id in cast_ids]
+    if compact:
+        from .custom_storyboard import enqueue_custom_outline, reserve_custom_batch_quota
+
+        text_models = await reserve_custom_batch_quota(db, user, payload.group_count, total)
+        config.update(serverManaged=True, creationRequestDigest=batch.digest)
     results = []
     for group_index in range(payload.group_count):
         title = title_base if payload.group_count == 1 else f"{title_base}-{group_index + 1:02d}"
@@ -696,6 +731,7 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
         task = await _create_general_task(
             db,
             project_id=project_id,
+            task_id=batch.task_ids[group_index] if batch else None,
             title=title,
             storyboard_type="general",
             status="parsed",
@@ -704,7 +740,7 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
             config=group_config,
             cast_ids=cast_ids,
         )
-        output = []
+        group_lines = []
         for index, duration in enumerate(durations):
             line = StoryboardLineModel(
                 id=uid("line"),
@@ -727,39 +763,44 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
                 generation_status="pending",
             )
             db.add(line)
-            await db.flush()
-            output.append(
-                {
-                    "id": line.id,
-                    "shotType": "empty",
-                    "plannedDuration": duration,
-                    "scenePrompt": "",
-                    "shotPrompt": "",
-                    "digitalHumanIds": [],
-                    "shotOptions": line.shot_options,
-                    "generationStatus": "pending",
-                }
-            )
+            group_lines.append(line)
+        if compact:
+            outlines.append(await enqueue_custom_outline(db, task, user, selected_humans, [line.id for line in group_lines], text_models))
         results.append(
             {
                 "taskId": task.id,
                 "projectId": project_id,
                 "title": title,
-                "status": "parsed",
+                "status": task.status,
                 "cast": cast_ids,
                 "totalDuration": sum(durations),
-                "storyboardConfig": group_config,
-                "lines": output,
+                "storyboardConfig": task.storyboard_config,
+                "lines": [creation_line(line) for line in group_lines] if not compact or group_index == 0 else [],
             }
         )
     await db.commit()
-    return {**results[0], "tasks": results, "groupCount": len(results)}
+    for index, job in enumerate(outlines):
+        await jobs.dispatch(job, run_storyboard_job, wake=index == 0)
+    return creation_response(results, compact)
 
 
-@router.post("/projects/{project_id}/storyboards/general/random", status_code=201)
-async def create_random_general_storyboard(project_id: str, payload: RandomGeneralStoryboardCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
+@router.post("/projects/{project_id}/storyboards/general/random", status_code=201, dependencies=[Depends(validate_batch_attribution)])
+async def create_random_general_storyboard(
+    project_id: str,
+    payload: RandomGeneralStoryboardCreate,
+    user: CurrentUser,
+    db: AsyncSession = Db,
+    compact: bool = False,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> dict:
     """Create same-prompt text-to-video lines without outline or scene generation."""
     await owned_project(db, user.id, project_id)
+    batch = None
+    if compact:
+        batch = await StoryboardBatch.begin(db, user.id, project_id, "general_random", idempotency_key, payload)
+        existing = await batch.replay(db)
+        if existing:
+            return existing
     model = (
         await db.execute(
             select(AiModelModel).where(
@@ -801,17 +842,28 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
         "character_prompt_policy": "video_model_random_v3",
         "outlineSkipped": True,
     }
+    if compact:
+        config.update(serverManaged=True, creationRequestDigest=batch.digest)
     results = []
     # Evenly distribute empty shots across the timeline instead of placing all
     # environment shots at the beginning.
     empty_positions = {min(total - 1, int(index * total / payload.empty_shot_count)) for index in range(payload.empty_shot_count)} if payload.empty_shot_count else set()
     shot_types = ["empty" if index in empty_positions else "character" for index in range(total)]
+    templates = []
+    job_ids = []
+    if compact:
+        from .main import require_active_model
+
+        model, provider = await require_active_model(db, payload.video_model, "video")
+        templates = await random_video_templates(db, user, payload, model, provider, durations, shot_types, {"empty": empty_prompt, "character": character_prompt})
+        await reserve_video_admission(db, user.id, count=total * payload.group_count)
     for group_index in range(payload.group_count):
         title = title_base if payload.group_count == 1 else f"{title_base}-{group_index + 1:02d}"
         group_config = {**config, "group_index": group_index + 1}
         task = await _create_general_task(
             db,
             project_id=project_id,
+            task_id=batch.task_ids[group_index] if batch else None,
             title=title,
             storyboard_type="general_random",
             status="ready",
@@ -820,7 +872,7 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
             config=group_config,
             cast_ids=[],
         )
-        output = []
+        group_lines = []
         for index, (duration, shot_type) in enumerate(zip(durations, shot_types, strict=True)):
             if shot_type == "empty":
                 prompt = empty_prompt
@@ -845,19 +897,9 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
                 generation_status="succeeded",
             )
             db.add(line)
-            await db.flush()
-            output.append(
-                {
-                    "id": line.id,
-                    "shotType": shot_type,
-                    "plannedDuration": duration,
-                    "scenePrompt": "",
-                    "shotPrompt": prompt,
-                    "digitalHumanIds": [],
-                    "shotOptions": options,
-                    "generationStatus": "succeeded",
-                }
-            )
+            group_lines.append(line)
+        if compact:
+            job_ids.extend(await insert_random_videos(db, user.id, task, group_lines, templates))
         results.append(
             {
                 "taskId": task.id,
@@ -866,12 +908,14 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
                 "status": "ready",
                 "cast": [],
                 "totalDuration": sum(durations),
-                "storyboardConfig": group_config,
-                "lines": output,
+                "storyboardConfig": task.storyboard_config,
+                "lines": [creation_line(line) for line in group_lines] if not compact or group_index == 0 else [],
             }
         )
     await db.commit()
-    return {**results[0], "tasks": results, "groupCount": len(results)}
+    if compact:
+        await dispatch_random_batch(job_ids, templates[0])
+    return creation_response(results, compact)
 
 
 @router.get("/tasks/{task_id}")
@@ -1009,7 +1053,10 @@ async def update_task(task_id: str, payload: TaskUpdate, user: CurrentUser, db: 
     changes = payload.model_dump(exclude_unset=True)
     if "storyboard_config" in changes:
         await db.refresh(item, with_for_update=True)
-        changes["storyboard_config"] = {**(item.storyboard_config or {}), **(changes["storyboard_config"] or {})}
+        submitted = dict(changes["storyboard_config"] or {})
+        for server_field in ("creationRequestDigest", "serverManaged"):
+            submitted.pop(server_field, None)
+        changes["storyboard_config"] = {**(item.storyboard_config or {}), **submitted}
     for key, value in changes.items():
         setattr(item, key, value)
     await db.commit()
