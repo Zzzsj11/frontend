@@ -162,7 +162,7 @@ class Settings:
     # v2 将大纲限制为紧凑决策协议；设为 v1 可无迁移快速回滚旧提示词链路。
     outline_protocol_version: str = os.getenv("OUTLINE_PROTOCOL_VERSION", "v2").lower()
     image_generation_concurrency: int = max(1, min(1000, int(os.getenv("IMAGE_GENERATION_CONCURRENCY", "200"))))
-    video_generation_concurrency: int = max(1, min(1000, int(os.getenv("VIDEO_GENERATION_CONCURRENCY", "200"))))
+    video_queue_limit_per_user: int = max(1, int(os.getenv("VIDEO_QUEUE_LIMIT_PER_USER", "10000")))
     # 图片/视频共用同一个上游账户并发池，避免两类各 200 时合计超发。
     provider_generation_worker_concurrency: int = max(1, min(200, int(os.getenv("PROVIDER_GENERATION_WORKER_CONCURRENCY", "200"))))
     image_result_processing_concurrency: int = max(1, min(100, int(os.getenv("IMAGE_RESULT_PROCESSING_CONCURRENCY", "40"))))

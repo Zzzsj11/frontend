@@ -96,7 +96,7 @@ from .storage import MAX_IMAGE_BYTES, get_storage, image_thumbnail, import_remot
 from .task_video_model import lock_video_task
 from .task_video_model import router as task_video_model_router
 from .upload_validation import ALLOWED_UPLOAD_TYPES
-from .usage_quota import consume_daily_quota
+from .usage_quota import consume_daily_quota, reserve_video_admission
 from .video_prompt_policy import append_shot_quality_requirements, compile_general_random_provider_prompt, compile_identity_safe_video_prompt
 
 logger = logging.getLogger(__name__)
@@ -933,6 +933,8 @@ async def _resolve_asset_avatar_urls(db: AsyncSession, image_urls: list[str], *,
 @app.post("/api/generations/videos", status_code=202, dependencies=[Depends(require_generation_attribution)])
 async def create_video_generation(payload: VideoGenerationCreate, user: CurrentUser, db: AsyncSession = Depends(database_session)) -> dict:
     job = await _enqueue_video_generation(payload, user, db)
+    if not getattr(job, "reused", False):
+        await reserve_video_admission(db, user.id, already_enqueued=True)
     await db.commit()
     if not getattr(job, "reused", False):
         await jobs.dispatch(job, lambda item: generate_video(payload, item))
@@ -1046,8 +1048,6 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
             kling_image_inputs(payload, identity_reference=bool(identity_indices))
         except ProviderError as exc:
             raise HTTPException(422, str(exc)) from exc
-    await consume_daily_quota(db, user_id=user.id, category="video", commit=False)
-    await _check_concurrency(db, user.id, "video", settings.video_generation_concurrency)
     if identity_indices:
         wardrobe = dict((line.shot_options or {}).get("wardrobeByCharacter") or {}) if line else {}
         task_config = dict(task.storyboard_config or {}) if task else {}
@@ -1155,6 +1155,8 @@ async def create_video_generations_batch(
             catalogs[model.provider_model_id] = await fetch_channels(model.provider_model_id, user.id)
     pending = [(item, await _enqueue_video_generation(item, user, db, catalogs=catalogs)) for item in payload.items]
     new_items = [item for item, job in pending if not getattr(job, "reused", False)]
+    if new_items:
+        await reserve_video_admission(db, user.id, count=len(new_items), already_enqueued=True)
     try:
         estimate = await ensure_video_batch_balance(new_items) if new_items else {}
     except ValueError as exc:
