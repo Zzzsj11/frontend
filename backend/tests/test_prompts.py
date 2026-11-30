@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -322,12 +323,30 @@ async def test_story_bible_policies_come_from_registry(client) -> None:
 @pytest.mark.parametrize("has_identity", [False, True], ids=["free-casting", "selected-identity"])
 async def test_general_prompt_keeps_headshot_identity_and_legacy_card_safety(client, monkeypatch, has_identity) -> None:
     from app import storyboard_prompt
+    from app.domain import _compact_storyboard_line_context, task_json
+    from app.models import ProjectTaskModel, StoryboardLineModel, utcnow
     from app.story_bible import build_general_story_bible
 
     planned = ["child-identity"] if has_identity else []
     humans = [{"id": "child-identity", "name": "儿童", "description": "六岁儿童，圆脸短发"}] if has_identity else []
     wardrobe = "蓝色羽绒服、长裤、冬靴"
-    bible = await build_general_story_bible(config={"genre": "流行歌曲", "season": "冬"}, shots=[], durations=[])
+    outfit = {planned[0]: wardrobe} if has_identity else {}
+    shot = {
+        "shotType": "character",
+        "requiredCharacterIds": planned,
+        "outlineScene": "冬日公园",
+        "outlineShot": "主角向前走",
+        "intent": "走进公园",
+        "characterAction": "向前走",
+        "emotionalFocus": "好奇",
+        "cameraPurpose": "跟拍",
+        **({"wardrobeByCharacter": outfit, "wardrobeGroupIndex": 0} if has_identity else {}),
+    }
+    config = {"genre": "流行歌曲", "season": "冬"}
+    bible = await build_general_story_bible(config=config, shots=[shot], durations=[5])
+    task = ProjectTaskModel(storyboard_config={**config, "storyBible": bible}, updated_at=utcnow())
+    line = StoryboardLineModel(id="line", sort_order=0, shot_options=shot)
+    policy = task_json(task)["storyboardConfig"]["storyBible"]["characterPolicy"]
     valid = json.dumps({"scenePrompt": "冬日公园", "shotPrompt": f"儿童穿{wardrobe}向前走", "digitalHumanIds": planned})
     monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_api_key="fake-key"))
     monkeypatch.setattr(storyboard_prompt, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
@@ -336,25 +355,30 @@ async def test_general_prompt_keeps_headshot_identity_and_legacy_card_safety(cli
         current={
             "shotType": "character",
             "plannedDigitalHumanIds": planned,
-            "outline": {"wardrobeByCharacter": {planned[0]: wardrobe} if planned else {}, "wardrobeGroupIndex": 0},
+            "outline": shot,
         },
-        full_context={"storyBible": bible},
+        full_context=_compact_storyboard_line_context(task, [line], line),
         allowed_humans=humans,
     )
     messages = result["usageRecords"][0]["requestMessages"]
     payload, _ = json.JSONDecoder().raw_decode(messages[1]["content"])
     reference_rule = next(rule for rule in payload["requirements"] if rule.startswith("当 source 为 general 且 plannedDigitalHumanIds 非空时"))
-    for text in (reference_rule, payload["globalContext"]["storyBible"]["characterPolicy"]):
-        assert "五官、脸型、肤色和年龄感" in text
-        assert "不得从头肩照推断或锁定全身身体比例" in text
-        assert "儿童与卡通人物不得成人化" in text
-        assert "必须忽略卡片" in text
-        assert "原始服装（含白色T恤、历史浅灰下装）、灰色背景、排版（含历史多视图）" in text
-        assert "职业" in text and "年代" in text
-        assert "用户明确要求 > 季节 > 歌曲曲风" in text
-        assert "wardrobeGroupIndex" in text
-        assert "发型和身体比例" not in text
-    assert "未选择人物时，每个人物镜可独立生成人物" in bible["characterPolicy"]
+    assert "五官、脸型、肤色和年龄感" in reference_rule
+    assert "不得从头肩照推断或锁定全身身体比例" in reference_rule
+    assert "儿童与卡通人物不得成人化" in reference_rule
+    assert "原始服装（含白色T恤、历史浅灰下装）、灰色背景、排版（含历史多视图）" in reference_rule
+    assert "职业" in reference_rule and "年代" in reference_rule
+    assert "用户明确要求 > 季节 > 歌曲曲风" in reference_rule
+    assert "wardrobeGroupIndex" in reference_rule
+    assert "发型和身体比例" not in reference_rule
+    assert payload["globalContext"]["continuity"]["character"] == policy
+    assert not re.search(r"[A-Za-z]", policy)
+    assert policy.count("空镜") == 1
+    assert policy.count("发型") == 1
+    assert "没选人物时，每个人物镜头可以单独安排人物和穿着" in policy
+    assert "衣服、背景和排版都不用照搬，也别从头肩照猜身材" in policy
+    assert policy.count("服装每三镜一组") == int(has_identity)
+    assert policy.count("所选季节的气温和天气") == int(has_identity)
     assert any("plannedDigitalHumanIds 为空时" in rule and "自由设计本镜人物" in rule for rule in payload["requirements"])
     assert payload["allowedCharacters"] == humans
     assert result["digitalHumanIds"] == planned

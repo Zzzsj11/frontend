@@ -98,9 +98,10 @@ async def build_general_story_bible(*, config: dict[str, Any], shots: list[dict[
         )
     character_policy = character_policy_prompt.render()
     if wardrobe_groups:
-        character_policy = (
-            character_policy + " 已选人物的面部身份跨镜一致，发型可随场景自然调整；服装按每 3 镜一个 wardrobeGroupIndex 规划，同组严格一致、切换组时明显换整套。"
-            "每套服装按‘用户明确要求 > 季节 > 曲风 > 歌词与叙事 > 场景和动作 > 光线、色彩与视觉风格’决策；除非用户明确另有要求，必须严格符合季节的温度、天气与穿着逻辑，并忽略人物参考图原始服装。"
+        character_policy += (
+            "\n\n服装每三镜一组，同组穿同一套，换组就换一套明显不同的。"
+            "穿什么先看你的要求。你没有特别指定，就要穿得符合所选季节的气温和天气。"
+            "再考虑曲风、歌词和剧情、场景和动作，最后搭配画面的光线、颜色和整体风格。"
         )
     return {
         "version": STORY_BIBLE_VERSION,

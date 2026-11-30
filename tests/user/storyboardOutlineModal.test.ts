@@ -14,6 +14,26 @@ describe('StoryboardOutlineModal wardrobe groups', () => {
     document.body.innerHTML = ''
   })
 
+  it.each([
+    '空镜严禁人物出镜。\n\n服装每三镜一组，同组穿同一套。',
+    '历史规则按 shotType 选择镜头。',
+  ])('renders the saved general policy verbatim', async (characterPolicy) => {
+    const store = useProjectStore()
+    store.activeStoryboardType = 'general'
+    store.activeStoryBible = {
+      version: 'story-bible-v6',
+      logline: '雨夜重逢',
+      characterPolicy,
+      shots: [],
+    }
+    store.outlineOpen = true
+
+    mount(StoryboardOutlineModal, { attachTo: document.body })
+    await nextTick()
+
+    expect(document.body.querySelector('.policy')?.textContent).toBe(characterPolicy)
+  })
+
   it('shows atmosphere intent and the three-shot wardrobe range for general storyboards', async () => {
     const store = useProjectStore()
     store.activeStoryBible = {
