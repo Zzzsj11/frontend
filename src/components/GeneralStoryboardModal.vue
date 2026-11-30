@@ -245,7 +245,7 @@ const submit = async () => {
       if (!videoBalanceCheckRequired(request.videoModel)) {
         const confirmed = await confirmDialog({
           title: '确认批量生成视频',
-          message: `本次将创建 ${request.groupCount ?? 1} 组、每组 ${request.totalDuration} 秒的视频任务。将按平台积分计费，实际扣减以各模型任务最终结算为准。`,
+          message: `本次将创建 ${request.groupCount ?? 1} 组，共 ${totalShots.value * (request.groupCount ?? 1)} 个视频片段，合计 ${seconds} 秒。将按平台积分计费，实际扣减以各模型任务最终结算为准。`,
           confirmText: '确定生成',
           cancelText: '取消',
         })
@@ -486,10 +486,15 @@ const submit = async () => {
             class="estimate"
             :class="{
               invalid:
-                totalShots > GENERAL_STORYBOARD_MAX_SHOTS || (totalShots > 0 && !durationIsValid),
+                totalShots > GENERAL_STORYBOARD_MAX_SHOTS ||
+                groupCount < 1 ||
+                groupCount > GENERAL_STORYBOARD_MAX_GROUPS ||
+                (totalShots > 0 && !durationIsValid),
             }"
           >
-            将创建 <strong>{{ groupCount }}</strong> 个子项目，每组生成
+            将创建 <strong>{{ groupCount }}</strong> 个子项目（最多
+            {{ GENERAL_STORYBOARD_MAX_GROUPS }} 组），共
+            <strong>{{ totalShots * groupCount }}</strong> 个片段，每组生成
             <strong>{{ totalShots }}</strong> 个视频（上限 {{ GENERAL_STORYBOARD_MAX_SHOTS }}）：{{
               emptyShotCount
             }}

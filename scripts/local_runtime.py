@@ -260,7 +260,11 @@ def main():
         migrate(env)
         if args.mode == "middleware":
             run([PYTHON, ROOT / "scripts/local_middleware_proof.py"], cwd=ROOT, env=env)
-            run([PYTHON, ROOT / "scripts/local_storyboard_batch_proof.py"], cwd=ROOT, env=env)
+            run(
+                [PYTHON, ROOT / "scripts/local_storyboard_batch_proof.py"],
+                cwd=ROOT,
+                env=env,
+            )
         elif args.mode == "dev":
             develop(env)
 

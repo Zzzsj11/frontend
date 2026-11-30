@@ -554,6 +554,13 @@ test('user generates an editable storyboard from ASS', async ({ page }) => {
   await expect(random.getByText('视觉与人物设定')).toHaveCount(0)
   await expect(random.getByText(/人物素材/)).toHaveCount(0)
   await expect(random.getByLabel('图片模型 *')).toHaveCount(0)
+  await random.getByLabel('空镜数量').fill('10')
+  await random.getByLabel('人物镜数量').fill('90')
+  await random.getByLabel('生成组数').fill('100')
+  await expect(random.locator('.estimate')).toContainText('10000 个片段')
+  await expect(random.locator('.modal-footer .btn-primary')).toBeEnabled()
+  await random.getByLabel('生成组数').fill('101')
+  await expect(random.locator('.modal-footer .btn-primary')).toBeDisabled()
   await random.getByRole('button', { name: '取消' }).click()
 
   await page.locator('.editor-footer').getByRole('button', { name: '创意视频' }).click()

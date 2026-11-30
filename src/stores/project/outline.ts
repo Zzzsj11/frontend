@@ -7,6 +7,39 @@ import { abortableSleep, registerTaskWatcher } from '../../utils/generationPolle
 import type { ProjectContext } from './contracts'
 
 export const outlineActions = {
+  // 服务端负责跨组调度，页面仅观察当前子项目。关闭或切换页面不会影响受理的批次。
+  async _watchManagedStoryboard(taskId: string) {
+    const watcher = registerTaskWatcher(taskId)
+    try {
+      while (!watcher.signal.aborted && this.activeTaskId === taskId) {
+        const fresh = await api.fetchSongScript(taskId, true).catch(() => null)
+        if (watcher.signal.aborted || this.activeTaskId !== taskId) return
+        if (fresh) {
+          this._setTaskStatus(taskId, fresh.status)
+          this.activeStoryBible = fresh.storyBible ?? null
+          this.outlineProgress = (fresh.outlineProgress as OutlineProgress | undefined) ?? null
+          this.outlineError =
+            fresh.status === 'outline_failed'
+              ? String(fresh.outlineProgress?.error || '大纲生成失败')
+              : null
+          const previous = new Map(this.lines.map((line) => [line.id, line]))
+          this.lines = fresh.lines.map((line) => {
+            const current = previous.get(line.id)
+            return current
+              ? { ...line, scene: current.scene, shot: current.shot, voice: current.voice }
+              : line
+          })
+          this.castIds = fresh.cast
+          this.taskScripts[taskId] = { cast: this.castIds, lines: this.lines }
+          if (['ready', 'partial', 'failed', 'outline_failed'].includes(fresh.status)) return
+        }
+        await abortableSleep(5000, watcher.signal)
+      }
+    } finally {
+      watcher.abort()
+    }
+  },
+
   openOutline() {
     if (this.activeTaskId && this.activeStoryBible) this.outlineOpen = true
   },

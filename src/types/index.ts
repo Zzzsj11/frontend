@@ -412,6 +412,8 @@ export interface RandomGeneralStoryboardRequest {
 }
 
 export interface GeneralStoryboardResult {
+  serverManaged?: boolean
+  status?: string
   taskId: string
   title: string
   cast: string[]

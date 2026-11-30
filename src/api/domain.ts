@@ -15,6 +15,7 @@ import type {
   StoryBible,
 } from '../types'
 import * as mediaGen from './mediaGen'
+import { ApiError } from '../errorBus'
 import { apiRequest, openApiStream } from './client'
 import { DEFAULT_IMAGE_MODEL, DEFAULT_VIDEO_MODEL } from '../generationModels'
 
@@ -526,33 +527,64 @@ export async function fetchGeneralStoryboardOptions(): Promise<GeneralStoryboard
   return apiRequest<GeneralStoryboardOptions>('/storyboards/general/options')
 }
 
+// 用项目与请求内容区分生成意图；网络断开后重试同一表单可找回已受理批次。
+async function createStoryboardBatch(
+  path: string,
+  payload: object,
+): Promise<GeneralStoryboardResult> {
+  const body = JSON.stringify(payload)
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))
+  const fingerprint = Array.from(new Uint8Array(digest), (n) =>
+    n.toString(16).padStart(2, '0'),
+  ).join('')
+  const storageKey = `mv:storyboard-intent:${path}:${fingerprint}`
+  const key = sessionStorage.getItem(storageKey) ?? crypto.randomUUID()
+  sessionStorage.setItem(storageKey, key)
+  try {
+    const result = await apiRequest<GeneralStoryboardResult>(`${path}?compact=true`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': key },
+      body,
+    })
+    sessionStorage.removeItem(storageKey)
+    return result
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      error.status &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.status !== 408
+    )
+      sessionStorage.removeItem(storageKey)
+    throw error
+  }
+}
+
 export async function generateGeneralStoryboard(
   req: GeneralStoryboardRequest,
 ): Promise<GeneralStoryboardResult> {
   if (!req.projectId) throw new Error('请先选择歌曲项目')
-  return apiRequest<GeneralStoryboardResult>(`/projects/${req.projectId}/storyboards/general`, {
-    method: 'POST',
-    body: JSON.stringify({
-      genre: req.genre,
-      secondary_category: req.secondaryCategory,
-      tertiary_category: req.tertiaryCategory,
-      season: req.season,
-      gender: req.gender,
-      age_group: req.ageGroup,
-      visual_style: req.visualStyle,
-      ratio: req.ratio,
-      resolution: req.resolution,
-      image_model: req.imageModel,
-      image_resolution: req.imageResolution ?? '1K',
-      video_model: req.videoModel,
-      empty_shot_count: req.emptyShotCount,
-      character_shot_count: req.characterShotCount,
-      total_duration: req.totalDuration,
-      group_count: req.groupCount ?? 1,
-      digital_human_ids: req.digitalHumanIds ?? [],
-      extra_requirement: req.extraRequirement ?? '',
-      overall_prompt: req.extraRequirement ?? '',
-    }),
+  return createStoryboardBatch(`/projects/${req.projectId}/storyboards/general`, {
+    genre: req.genre,
+    secondary_category: req.secondaryCategory,
+    tertiary_category: req.tertiaryCategory,
+    season: req.season,
+    gender: req.gender,
+    age_group: req.ageGroup,
+    visual_style: req.visualStyle,
+    ratio: req.ratio,
+    resolution: req.resolution,
+    image_model: req.imageModel,
+    image_resolution: req.imageResolution ?? '1K',
+    video_model: req.videoModel,
+    empty_shot_count: req.emptyShotCount,
+    character_shot_count: req.characterShotCount,
+    total_duration: req.totalDuration,
+    group_count: req.groupCount ?? 1,
+    digital_human_ids: req.digitalHumanIds ?? [],
+    extra_requirement: req.extraRequirement ?? '',
+    overall_prompt: req.extraRequirement ?? '',
   })
 }
 
@@ -560,25 +592,19 @@ export async function generateRandomGeneralStoryboard(
   req: RandomGeneralStoryboardRequest,
 ): Promise<GeneralStoryboardResult> {
   if (!req.projectId) throw new Error('请先选择歌曲项目')
-  return apiRequest<GeneralStoryboardResult>(
-    `/projects/${req.projectId}/storyboards/general/random`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        genre: req.genre,
-        secondary_category: req.secondaryCategory,
-        tertiary_category: req.tertiaryCategory,
-        ratio: req.ratio,
-        resolution: req.resolution,
-        video_model: req.videoModel,
-        empty_shot_count: req.emptyShotCount,
-        character_shot_count: req.characterShotCount,
-        total_duration: req.totalDuration,
-        group_count: req.groupCount ?? 1,
-        extra_requirement: req.extraRequirement ?? '',
-      }),
-    },
-  )
+  return createStoryboardBatch(`/projects/${req.projectId}/storyboards/general/random`, {
+    genre: req.genre,
+    secondary_category: req.secondaryCategory,
+    tertiary_category: req.tertiaryCategory,
+    ratio: req.ratio,
+    resolution: req.resolution,
+    video_model: req.videoModel,
+    empty_shot_count: req.emptyShotCount,
+    character_shot_count: req.characterShotCount,
+    total_duration: req.totalDuration,
+    group_count: req.groupCount ?? 1,
+    extra_requirement: req.extraRequirement ?? '',
+  })
 }
 
 /** POST /api/scene/generate — 根据场景提示词生成分镜的背景场景图 */

@@ -1774,6 +1774,47 @@ describe('random general storyboard', () => {
   beforeEach(() => setActivePinia(createPinia()))
   afterEach(() => vi.restoreAllMocks())
 
+  it('recovers a managed batch with the same key after a lost response and opens only the first group', async () => {
+    const store = useProjectStore()
+    store.activeSongId = 'managed-project'
+    store.songProjects = [{ id: store.activeSongId, name: '项目', tasks: [] }]
+    const load = vi.spyOn(store, '_loadTask').mockResolvedValue()
+    const submit = vi.spyOn(store, '_generateRandomShotsBatch').mockResolvedValue()
+    const items = Array.from({ length: 100 }, (_, index) => ({
+      taskId: `group-${index}`,
+      title: String(index),
+      status: 'ready',
+      cast: [],
+      lines: [],
+    }))
+    const response = { ...items[0], serverManaged: true, tasks: items, totalDuration: 600 }
+    const network = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(Response.json(response))
+    const form = {
+      genre: '流行',
+      ratio: '16:9',
+      resolution: '720p',
+      videoModel: 'doubao-seedance-2.0-all-in-one',
+      emptyShotCount: 30,
+      characterShotCount: 70,
+      groupCount: 100,
+      totalDuration: 600,
+    } as const
+    await store.runRandomGeneralStoryboard(form)
+    expect(store.songProjects[0].tasks).toHaveLength(0)
+    await store.runRandomGeneralStoryboard(form)
+    const keys = network.mock.calls.map((call) =>
+      new Headers(call[1]?.headers).get('Idempotency-Key'),
+    )
+    expect(keys[0]).toBeTruthy()
+    expect(keys).toEqual([keys[0], keys[0]])
+    expect(store.songProjects[0].tasks).toHaveLength(100)
+    expect(load).toHaveBeenCalledWith('managed-project', 'group-0')
+    expect(submit).not.toHaveBeenCalled()
+  })
+
   it('creates ready same-prompt lines and starts video generation without an outline', async () => {
     const store = useProjectStore()
     store.activeSongId = 'song-random'

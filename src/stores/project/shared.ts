@@ -17,7 +17,7 @@ export const sidebarKeys = (userId: string) => ({
 /** 「批量生成视频」进行中标记持久化 key（按用户+任务隔离）：刷新/切走子任务中断后，回到该任务时续跑 */
 export const batchShotKey = (userId: string, taskId: string) => `mv_batch_shot_${userId}_${taskId}`
 
-/** 与后端单用户视频生成上限一致，仅控制本地提交队列；供应商并发由后端执行池管理。 */
+/** 手动生成仅控制本地提交队列；供应商并发由后端执行池管理。 */
 export const BATCH_SHOT_CONCURRENCY = 200
 
 export const mapGeneralStoryboardLines = (

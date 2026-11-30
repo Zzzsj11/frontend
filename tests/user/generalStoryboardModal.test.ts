@@ -183,8 +183,9 @@ describe('general storyboard defaults', () => {
       document.body.querySelectorAll('input[type="number"]'),
     ) as HTMLInputElement[]
     expect(numbers.map((input) => input.value)).toEqual(['3', '14', '210', '1'])
-    expect(numbers.slice(0, 2).map((input) => input.max)).toEqual(['30', '30'])
-    expect(document.body.textContent).toContain('上限 30')
+    expect(numbers.slice(0, 2).map((input) => input.max)).toEqual(['100', '100'])
+    expect(numbers[3].max).toBe('100')
+    expect(document.body.textContent).toContain('上限 100')
     wrapper.unmount()
   })
 

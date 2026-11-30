@@ -1127,11 +1127,13 @@ async def test_general_story_bible_logline_joins_present_categories() -> None:
 
 
 @pytest.mark.parametrize("random_mode", [False, True])
-def test_general_storyboard_accepts_30_shots_but_rejects_31(random_mode):
+def test_general_storyboard_accepts_100_shots_and_groups_but_rejects_101(random_mode):
     from app.schemas import RandomGeneralStoryboardCreate
 
     schema = RandomGeneralStoryboardCreate if random_mode else GeneralStoryboardCreate
-    payload = dict(genre="流行", season="秋", gender="女", age_group="青年", visual_style="写实", empty_shot_count=5, character_shot_count=25, total_duration=300)
-    assert schema(**payload).character_shot_count == 25
-    with pytest.raises(ValidationError, match="最多生成 30"):
-        schema(**{**payload, "character_shot_count": 26})
+    payload = dict(genre="流行", season="秋", gender="女", age_group="青年", visual_style="写实", empty_shot_count=5, character_shot_count=95, group_count=100, total_duration=1000)
+    assert schema(**payload).character_shot_count == 95
+    with pytest.raises(ValidationError, match="最多生成 100"):
+        schema(**{**payload, "character_shot_count": 96})
+    with pytest.raises(ValidationError):
+        schema(**{**payload, "group_count": 101})

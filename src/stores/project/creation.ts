@@ -1,5 +1,6 @@
 import type {
   GeneralStoryboardRequest,
+  GeneralStoryboardResult,
   RandomGeneralStoryboardRequest,
   ScriptLine,
   StoryBible,
@@ -12,6 +13,31 @@ import { normalizeShotOptions } from '../../mediaConstraints'
 import { cancelTaskWatchers } from '../../utils/generationPoller'
 import { mapGeneralStoryboardLines, DEFAULT_SHOT_OPTIONS } from './shared'
 import type { ProjectContext } from './contracts'
+
+async function openCreatedBatch(
+  store: ProjectContext,
+  projectId: string,
+  response: GeneralStoryboardResult,
+  storyboardType: 'general' | 'general_random',
+) {
+  const project = store.songProjects.find((item) => item.id === projectId)
+  if (!project) return
+  const existing = new Set(project.tasks.map((item) => item.id))
+  for (const task of response.tasks ?? [response]) {
+    if (existing.has(task.taskId)) continue
+    project.tasks.push({
+      id: task.taskId,
+      title: task.title,
+      updatedAt: '刚刚',
+      storyboardType,
+      status: task.status,
+    })
+  }
+  if (store.activeSongId === projectId) {
+    store._cacheCurrentTask()
+    await store._loadTask(projectId, response.taskId)
+  }
+}
 
 export const creationActions = {
   // ---------- Mock API 联动 ----------
@@ -72,10 +98,13 @@ export const creationActions = {
     try {
       // 全新状态直接点「定制通用分镜」：自动创建未命名项目承载本次生成
       await this.ensureSongProjectForGeneration()
-      const response = await api.generateGeneralStoryboard({
-        ...req,
-        projectId: this.activeSongId,
-      })
+      const projectId = this.activeSongId
+      const response = await api.generateGeneralStoryboard({ ...req, projectId })
+      if (response.serverManaged) {
+        this.generalStoryboardOpen = false
+        await openCreatedBatch(this, projectId, response, 'general')
+        return
+      }
       const results = response.tasks?.length ? response.tasks : [response]
       const result = results[0]
       const toLines = (items: typeof result.lines): ScriptLine[] =>
@@ -158,10 +187,13 @@ export const creationActions = {
     this.randomGeneralStoryboardError = null
     try {
       await this.ensureSongProjectForGeneration()
-      const response = await api.generateRandomGeneralStoryboard({
-        ...req,
-        projectId: this.activeSongId,
-      })
+      const projectId = this.activeSongId
+      const response = await api.generateRandomGeneralStoryboard({ ...req, projectId })
+      if (response.serverManaged) {
+        this.randomGeneralStoryboardOpen = false
+        await openCreatedBatch(this, projectId, response, 'general_random')
+        return
+      }
       const results = response.tasks?.length ? response.tasks : [response]
       const result = results[0]
       const toLines = (items: typeof result.lines): ScriptLine[] =>

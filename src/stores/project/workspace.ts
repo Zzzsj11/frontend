@@ -163,6 +163,11 @@ export const workspaceActions = {
       // 刷新/切走前批量生成未跑完：恢复进行中状态并续跑剩余行
       if (auth.user && localStorage.getItem(batchShotKey(auth.user.id, taskId)))
         void this.generateAllShots()
+      if (script.storyboardType === 'general' && script.storyboardConfig?.serverManaged) {
+        if (!['ready', 'failed', 'partial', 'outline_failed'].includes(script.status))
+          void this._watchManagedStoryboard(taskId)
+        return
+      }
       if (
         (script.storyboardType === 'ass' || script.storyboardType === 'general') &&
         (script.status === 'parsed' || script.status === 'outlining')
