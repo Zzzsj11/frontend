@@ -39,18 +39,19 @@ def test_generation_endpoint_returns_readable_429_when_quota_is_exhausted(client
     from app.database import session_factory
     from app.usage_quota import consume_daily_quota
 
-    user = client.get("/api/auth/me").json()
-    assert client.patch(f"/api/admin/users/{user['id']}", json={"daily_video_limit": 1}).status_code == 200
+    from test_multi_user import create_and_login_user
+
+    user_id, headers = create_and_login_user(client, "quota-exhausted-video-user")
+    assert client.patch(f"/api/admin/users/{user_id}", json={"daily_video_limit": 1}).status_code == 200
 
     async def exhaust() -> None:
         async with session_factory() as db:
-            await consume_daily_quota(db, user_id=user["id"], category="video")
+            await consume_daily_quota(db, user_id=user_id, category="video")
 
     asyncio.run(exhaust())
-    response = client.post("/api/generations/videos", json={"prompt": "quota", "duration": 5})
+    response = client.post("/api/generations/videos", headers=headers, json={"prompt": "quota", "duration": 5})
     assert response.status_code == 429
     assert response.json()["detail"] == "今日视频生成调用量已达到上限（1次），请明日再试"
-    assert client.patch(f"/api/admin/users/{user['id']}", json={"daily_video_limit": 100}).status_code == 200
 
 
 def test_per_user_limit_resets_on_next_natural_day(client, monkeypatch) -> None:
