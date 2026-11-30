@@ -22,7 +22,7 @@ const motifNames = (ids: string[] = []) =>
   ids
     .map((id) => store.activeStoryBible?.motifs?.find((item) => item.id === id)?.name || id)
     .join('、')
-/** 历史任务的约束文案混入了内部字段名，展示时替换为中文（新建任务后端已直接输出中文） */
+/** 字幕分镜的历史约束文案混入了内部字段名，展示时替换为中文 */
 const POLICY_TERM_ZH: Record<string, string> = {
   requiredCharacterIds: '预分配角色',
   shotType: '镜头类型',
@@ -150,7 +150,13 @@ const regenerate = async () => {
       <!-- 逐镜大纲 Tab（原内容） -->
       <template v-if="tab === 'shots'">
         <p class="outline-sub">{{ store.activeStoryBible.logline }}</p>
-        <div class="policy">{{ displayPolicy(store.activeStoryBible.characterPolicy) }}</div>
+        <div class="policy">
+          {{
+            store.activeStoryboardType === 'general'
+              ? store.activeStoryBible.characterPolicy
+              : displayPolicy(store.activeStoryBible.characterPolicy)
+          }}
+        </div>
         <div v-if="store.failedOutlineSegments.length" class="failed-segments">
           <div
             v-for="seg in store.failedOutlineSegments"
@@ -405,6 +411,7 @@ const regenerate = async () => {
   color: var(--palette-a84d20);
   font-size: var(--font-sm);
   line-height: 1.6;
+  white-space: pre-line;
 }
 .outline-list {
   display: flex;
