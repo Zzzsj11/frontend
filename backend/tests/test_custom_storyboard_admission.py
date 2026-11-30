@@ -170,13 +170,17 @@ async def test_exhausted_last_shot_finishes_group_and_batch(client, other_shot, 
     assert progress["failed"] == (2 if other_shot == "failed" else 1)
 
 
-async def test_embedded_worker_starts_committed_custom_outline_and_prompt_after_restart(client, monkeypatch):
+def test_embedded_worker_starts_committed_custom_outline_and_prompt_after_restart(client, monkeypatch):
     import asyncio
-    from dataclasses import replace
 
     from app import worker
 
-    monkeypatch.setattr(worker, "settings", replace(worker.settings, worker_poll_seconds=0.05))
+    # Simulate losing all wake notifications across the restart. Real Redis
+    # blocking pops and cancellation are independently exercised by the middleware proof.
+    async def missing_notifications(timeout, queues):
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(worker, "wait_for_worker_wakeup", missing_notifications)
     shot = {
         "index": 0,
         "shotType": "empty",
@@ -209,19 +213,24 @@ async def test_embedded_worker_starts_committed_custom_outline_and_prompt_after_
     )
     assert response.status_code == 201
     task_id = response.json()["taskId"]
+
     # The testclient's normal monitor is disabled. Start the real embedded Worker
     # only after the original request has returned and its notification is gone.
-    monitor = asyncio.create_task(run_custom_service())
-    try:
-        async with asyncio.timeout(20):
-            while True:
-                async with session_factory() as db:
-                    if (await db.get(ProjectTaskModel, task_id)).status == "ready":
-                        break
-                if monitor.done():
-                    await monitor
-                await asyncio.sleep(0.15)
-        assert (outline.await_count, prompt.await_count) == (1, 1)
-    finally:
-        monitor.cancel()
-        await asyncio.gather(monitor, return_exceptions=True)
+    async def restart():
+        monitor = asyncio.create_task(run_custom_service())
+        try:
+            async with asyncio.timeout(20):
+                while True:
+                    async with session_factory() as db:
+                        if (await db.get(ProjectTaskModel, task_id)).status == "ready":
+                            break
+                    if monitor.done():
+                        await monitor
+                    await asyncio.sleep(0.15)
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+    # Redis connections used by the embedded Worker belong to the API's event loop.
+    client.portal.call(restart)
+    assert (outline.await_count, prompt.await_count) == (1, 1)
