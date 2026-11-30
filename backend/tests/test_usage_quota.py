@@ -36,10 +36,10 @@ def test_daily_quota_is_per_user_and_category(client) -> None:
 
 
 def test_generation_endpoint_returns_readable_429_when_quota_is_exhausted(client) -> None:
+    from test_multi_user import create_and_login_user
+
     from app.database import session_factory
     from app.usage_quota import consume_daily_quota
-
-    from test_multi_user import create_and_login_user
 
     user_id, headers = create_and_login_user(client, "quota-exhausted-video-user")
     assert client.patch(f"/api/admin/users/{user_id}", json={"daily_video_limit": 1}).status_code == 200
