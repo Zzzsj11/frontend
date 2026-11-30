@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from math import ceil
 from typing import Any
 
 from .media_constraints import MAX_VIDEO_DURATION, MIN_VIDEO_DURATION, normalize_video_duration
@@ -161,6 +162,18 @@ def exact_durations(total_duration: float, count: int, capabilities: dict | None
         allowed = [value for value in allowed if value in options]
     if not allowed:
         raise ValueError("该视频模型没有可用的生成时长，请检查模型能力配置")
+    if len(allowed) == 1:
+        return [allowed[0]] * count
+    # Contiguous durations and all current discrete catalog options are evenly
+    # spaced. Pick the nearest feasible total (lower on ties), then distribute
+    # adjacent duration choices; this minimizes squared deviation in O(count).
+    step = allowed[1] - allowed[0]
+    if all(right - left == step for left, right in zip(allowed, allowed[1:])):
+        steps = ceil((total_duration - allowed[0] * count) / step - 0.5)
+        steps = max(0, min(steps, (len(allowed) - 1) * count))
+        low, longer = divmod(steps, count)
+        return [allowed[low] + step] * longer + [allowed[low]] * (count - longer)
+
     # Find the closest feasible total, then the most even allocation. Replanning
     # the adjusted total is stable even for discrete options such as [4, 8].
     target = total_duration / count

@@ -226,6 +226,7 @@ export type ProjectActions = {
    */
   _watchOutline(taskId: string): Promise<'completed' | 'timeout' | 'navigation-cancelled'>
   /** 分镜大纲生成（ASS 上传后自动调用 / 通用分镜创建后自动调用 / 失败后手动重试）：202 受理 + SSE 进度；成功后自动接续逐句提示词生成 */
+  _watchManagedStoryboard(taskId: string): Promise<void>
   runOutlineGeneration(taskId?: string): Promise<void>
   /** 批量定制通用分镜的非当前子项目：启动大纲、等待落库，再接续逐镜提示词。 */
   _runSiblingGeneralStoryboard(taskId: string): Promise<void>

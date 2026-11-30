@@ -119,6 +119,53 @@ async def proof():
             job = await db.get(GenerationJobModel, "local-proof-job")
             job.status, job.deleted_at = "queued", utcnow()
         assert await _claim(("general_outline",), (), "must-not-claim-deleted") is None
+        # Mixed-version exports have only a kind, with no execution pool in the request.
+        async with session_factory.begin() as db:
+            db.add_all(
+                GenerationJobModel(
+                    id=f"zip-{i}", kind="export", user_id="local-proof-user", request={}
+                )
+                for i in range(12)
+            )
+            db.add_all(
+                GenerationJobModel(
+                    id=f"render-{i}",
+                    kind="mv_export",
+                    user_id="local-proof-user",
+                    request={
+                        "_executionPool": "mv-final-render",
+                        "_executionConcurrency": 1,
+                    },
+                )
+                for i in range(2)
+            )
+        replicas = await asyncio.gather(
+            *(
+                _claim_batch(("export",), (), f"zip-worker-{i}", "", 20)
+                for i in range(3)
+            )
+        )
+        claimed_zips = [job for batch in replicas for job in batch]
+        assert len(claimed_zips) == 5 and all(
+            job.kind == "export" for job in claimed_zips
+        )
+        render = await _claim_batch(("mv_export",), (), "render-worker", "", 5)
+        assert len(render) == 1 and render[0].kind == "mv_export"
+        assert not await _claim_batch(("mv_export",), (), "other-render-worker", "", 5)
+        async with session_factory.begin() as db:
+            (await db.get(GenerationJobModel, claimed_zips[0].id)).status = "succeeded"
+            for job_id in (claimed_zips[1].id, render[0].id):
+                (await db.get(GenerationJobModel, job_id)).lease_expires_at = (
+                    utcnow() - timedelta(seconds=1)
+                )
+        assert len(await _claim_batch(("export",), (), "zip-refill", "", 20)) == 1
+        assert await _recover_stale(("export",), ()) == (1, 0)
+        async with session_factory() as db:
+            assert (await db.get(GenerationJobModel, render[0].id)).status == "running"
+        assert await _recover_stale(("mv_export",), ()) == (1, 0)
+        print(
+            "PASS: independent ZIP and render claims, limits, refill and lease recovery"
+        )
         # Saturate one model pool ahead of another; a lost Redis key cannot erase PG occupancy.
         async with session_factory.begin() as db:
             for index in range(103):
@@ -210,7 +257,7 @@ async def proof():
         from dataclasses import replace
         from unittest.mock import AsyncMock, patch
 
-        from app import domain, main
+        from app import domain, main, usage_quota
         from app.agent_attribution import attribution_context
         from app.jobs import jobs
         from app.models import (
@@ -219,7 +266,11 @@ async def proof():
             ProjectTaskModel,
             StoryboardLineModel,
         )
-        from app.schemas import ImageGenerationCreate, StoryboardLineGenerate
+        from app.schemas import (
+            ImageGenerationCreate,
+            StoryboardLineGenerate,
+            VideoGenerationCreate,
+        )
         from fastapi import HTTPException
 
         owner_id = "local-admission-user"
@@ -254,7 +305,7 @@ async def proof():
                     )
                 )
 
-        async def submit(kind):
+        async def submit(kind, request_id=None):
             async with session_factory() as db:
                 user = await db.get(UserModel, owner_id)
                 try:
@@ -262,6 +313,17 @@ async def proof():
                         await main.create_image_generation(
                             ImageGenerationCreate(
                                 model="nano-banana-2.1-all-in-one", prompt="synthetic"
+                            ),
+                            user,
+                            db,
+                        )
+                    elif kind == "video":
+                        await main.create_video_generation(
+                            VideoGenerationCreate(
+                                model="doubao-seedance-2.0-all-in-one",
+                                prompt="synthetic",
+                                duration=5,
+                                request_id=request_id,
                             ),
                             user,
                             db,
@@ -281,6 +343,11 @@ async def proof():
         with (
             attribution_context("agent_test", "code-agent", "local-admission-proof"),
             patch.object(jobs, "dispatch", AsyncMock()) as dispatch,
+            patch.object(
+                usage_quota,
+                "settings",
+                replace(usage_quota.settings, video_queue_limit_per_user=1),
+            ),
             patch.object(
                 main,
                 "settings",
@@ -304,6 +371,12 @@ async def proof():
                 202,
                 409,
             ]
+            # Distinct intents compete for the same final waiting slot on separate PostgreSQL sessions.
+            assert sorted(
+                await asyncio.gather(
+                    submit("video", "queue-last-a"), submit("video", "queue-last-b")
+                )
+            ) == [202, 429]
             async with session_factory() as db:
                 try:
                     await domain._submit_storyboard_lines(
@@ -318,7 +391,7 @@ async def proof():
                     assert exc.status_code == 429
                 else:
                     raise AssertionError("quota failure expected")
-            assert dispatch.await_count == 2
+            assert dispatch.await_count == 3
         async with session_factory() as db:
             quotas = dict(
                 (
@@ -330,12 +403,22 @@ async def proof():
                     )
                 ).all()
             )
-            assert quotas == {"image": 1, "chat": 1}
+            assert quotas == {"image": 1, "chat": 1, "video": 1}
+            queued_videos = (
+                await db.scalars(
+                    select(GenerationJobModel.id).where(
+                        GenerationJobModel.user_id == owner_id,
+                        GenerationJobModel.kind == "video",
+                        GenerationJobModel.status == "queued",
+                    )
+                )
+            ).all()
+            assert len(queued_videos) == 1
             assert (
                 await db.get(StoryboardLineModel, "proof-line-1")
             ).generation_status == "pending"
         print(
-            "PASS: atomic image and storyboard admission; partial batch quota failure rolls back"
+            "PASS: atomic image, storyboard and competing video admission; rejected work rolls back"
         )
         # Separate Redis client connections execute the actual atomic Lua gate.
         tokens = await asyncio.gather(

@@ -27,6 +27,7 @@ export class GenerationJobFailed extends Error {}
 export class GenerationReconciliationRequired extends Error {}
 
 export interface GenerationJobSnapshot<R = unknown> {
+  kind?: string
   id: string
   status: string
   progress?: number
@@ -111,6 +112,8 @@ async function fetchBatchSnapshots(
 }
 
 function settleEntry(entry: WatchEntry<unknown>, job: GenerationJobSnapshot): boolean {
+  // 后端允许视频在本地等待超过两小时，持续观察服务端已确认的排队工单。
+  if (job.kind === 'video' && job.status === 'queued') entry.deadline = Date.now() + 7_500_000
   if (job.phase === 'auto_reconciling') entry.deadline = Date.now() + 660_000
   entry.failures = 0
   entry.nextPollAt = Date.now() + POLL_INTERVAL_MS

@@ -127,7 +127,7 @@ const regenerate = async () => {
             <div class="scene-index">{{ String(group.groupIndex + 1).padStart(2, '0') }}</div>
             <div class="scene-body">
               <div class="scene-head">
-                <strong>服装组 {{ group.groupIndex + 1 }}</strong>
+                <strong>视觉组 {{ group.groupIndex + 1 }}</strong>
                 <span class="scene-range"
                   >镜头 {{ group.shotStart + 1 }}–{{ group.shotEnd + 1 }}</span
                 >
@@ -217,11 +217,11 @@ const regenerate = async () => {
                 >
                 <span v-if="shot.characterAction"><b>动作：</b>{{ shot.characterAction }}</span>
                 <span v-if="shot.emotionalFocus"><b>情绪：</b>{{ shot.emotionalFocus }}</span>
-                <span v-if="shot.cameraPurpose"><b>镜头目的：</b>{{ shot.cameraPurpose }}</span>
+                <span v-if="shot.cameraPurpose"><b>运镜：</b>{{ shot.cameraPurpose }}</span>
                 <span v-if="shot.wardrobeGroupIndex !== undefined"
-                  ><b>服装组：</b>{{ shot.wardrobeGroupIndex + 1 }}</span
+                  ><b>视觉组：</b>{{ shot.wardrobeGroupIndex + 1 }}</span
                 >
-                <span v-if="shot.wardrobeIntent"><b>服装意境：</b>{{ shot.wardrobeIntent }}</span>
+                <span v-if="shot.wardrobeIntent"><b>视觉意境：</b>{{ shot.wardrobeIntent }}</span>
                 <span v-if="shot.motifIds?.length"
                   ><b>视觉母题：</b>{{ motifNames(shot.motifIds) }}</span
                 >
@@ -243,7 +243,7 @@ const regenerate = async () => {
                   }}</span
                 >
                 <span v-if="shot.materialDuration !== undefined"
-                  ><b>时间轴素材：</b>{{ shot.materialDuration }} 秒</span
+                  ><b>时长：</b>{{ shot.materialDuration }} 秒</span
                 >
               </div>
             </div>

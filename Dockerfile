@@ -3,8 +3,6 @@ ARG NGINX_BASE_IMAGE=nginx:1.30-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768
 FROM ${NODE_BASE_IMAGE} AS build
 
 WORKDIR /app
-ARG RELEASE_VERSION=development
-ENV VITE_RELEASE_VERSION=${RELEASE_VERSION}
 COPY package.json package-lock.json ./
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 RUN npm config set registry "$NPM_REGISTRY" \
@@ -13,6 +11,8 @@ RUN npm config set registry "$NPM_REGISTRY" \
 COPY index.html vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json ./
 COPY src/ ./src/
 COPY public/ ./public/
+ARG RELEASE_VERSION=development
+ENV VITE_RELEASE_VERSION=${RELEASE_VERSION}
 RUN npm run build
 
 FROM ${NGINX_BASE_IMAGE}

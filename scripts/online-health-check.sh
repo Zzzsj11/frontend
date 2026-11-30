@@ -17,6 +17,9 @@ workers=(worker-chat worker-storyboard worker-image worker-media worker-export)
 if [[ -f .deployment/info.json ]] && python3 -c 'import json,sys; sys.exit(not json.load(open(".deployment/info.json")).get("splitVideoWorkers", False))'; then
   workers+=(worker-wan worker-seedance)
 fi
+if [[ -f .deployment/info.json ]] && python3 -c 'import json,sys; sys.exit(not json.load(open(".deployment/info.json")).get("splitExportWorkers", False))'; then
+  workers+=(worker-render)
+fi
 services=(postgres redis backend frontend)
 execution_mode="$("${compose[@]}" config --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["backend"]["environment"].get("JOB_EXECUTION_MODE", "inline"))' 2>/dev/null || true)"
 if [[ "$execution_mode" == "worker" ]]; then

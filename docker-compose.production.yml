@@ -73,25 +73,19 @@ services:
           cpus: '1.00'
           memory: 1G
   worker-export:
-    image: ${REGISTRY:?set REGISTRY}/mv-agent-backend:${RELEASE_VERSION:?set RELEASE_VERSION}
-    build: !reset null
-    secrets:
-      - runtime_secrets
-    environment:
-      APP_ENV: production
-      DEPLOYMENT_TIER: ${DEPLOYMENT_TIER:-}
-      TLS_DOMAIN: ${TLS_DOMAIN:-}
-      JWT_SECRET: ''
-      DATABASE_URL: ''
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      POSTGRES_USER: ${POSTGRES_USER:-mvagent}
-      POSTGRES_DB: ${POSTGRES_DB:-mvagent}
+    <<: *video-worker
     deploy:
       resources:
         limits:
-          cpus: '2.00'
-          memory: 6G
+          cpus: '2.50'
+          memory: 768M
+  worker-render:
+    <<: *video-worker
+    deploy:
+      resources:
+        limits:
+          cpus: '2.50'
+          memory: 4G
   worker-chat:
     image: ${REGISTRY:?set REGISTRY}/mv-agent-backend:${RELEASE_VERSION:?set RELEASE_VERSION}
     build: !reset null

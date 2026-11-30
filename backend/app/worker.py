@@ -16,7 +16,7 @@ from sqlalchemy import Integer, func, or_, select, update
 from .chat import chat_manager
 from .config import settings, validate_runtime_security
 from .database import close_database, init_database, session_factory
-from .domain import _run_material_export, run_storyboard_job
+from .domain import _refresh_storyboard_status_for_task, _run_material_export, run_storyboard_job
 from .jobs import Job, durable_pool_available, jobs
 from .models import GenerationJobModel, ProjectTaskModel, WorkerInstanceModel, utcnow
 from .providers import ProviderError, check_existing_image, generate_image, generate_video, resume_generation, validate_media_job_source
@@ -82,9 +82,14 @@ async def _claim_batch(kinds, providers, worker_id, queue, free):
             full = [pool for pool in VIDEO_POOLS.values() if occupied.get(pool, 0) >= settings.video_model_slots]
             if full:
                 eligible.append((row.kind != "video") | resumed | pool_column().not_in(full))
+        if pg and ("export" in kinds or "mv_export" in kinds):
+            await session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("mv:export:render", 0))))
+        zip_slots = settings.export_concurrency
+        if "export" in kinds:
+            zip_slots -= await session.scalar(select(func.count()).select_from(row).where(row.kind == "export", row.status == "running", row.deleted_at.is_(None)))
+            if zip_slots <= 0:
+                eligible.append(row.kind != "export")
         if "mv_export" in kinds:
-            if pg:
-                await session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("mv:export:render", 0))))
             if await session.scalar(select(row.id).where(row.kind == "mv_export", row.status == "running", row.deleted_at.is_(None)).limit(1)):
                 eligible.append(row.kind != "mv_export")
         if pg:
@@ -105,7 +110,9 @@ async def _claim_batch(kinds, providers, worker_id, queue, free):
                     )
         # Only lightweight identifiers enter the 1000-row candidate window.
         candidates = (
-            await session.execute(select(row.id, row.project_task_id, row.created_at, pool_column().label("pool")).where(*eligible).order_by(row.created_at, row.id).limit(1000))
+            await session.execute(
+                select(row.id, row.kind, row.project_task_id, row.created_at, pool_column().label("pool")).where(*eligible).order_by(row.created_at, row.id).limit(1000)
+            )
         ).all()
         tasks = {item.project_task_id for item in candidates if item.project_task_id}
         active = {}
@@ -168,6 +175,10 @@ async def _claim_batch(kinds, providers, worker_id, queue, free):
                 batch.append(job)
                 active[model.project_task_id] = active.get(model.project_task_id, 0) + 1
                 rendered |= model.kind == "mv_export"
+                if model.kind == "export":
+                    zip_slots -= 1
+                    if zip_slots == 0:
+                        candidates = [c for c in candidates if c.kind != "export"]
             await session.commit()
         except BaseException:
             for lease in leases:
@@ -179,6 +190,7 @@ async def _claim_batch(kinds, providers, worker_id, queue, free):
 async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], queue: str = "") -> tuple[int, int]:
     """只恢复租约已过期的任务；旧数据回退到 updated_at 判定。"""
     resumed = failed = 0
+    failed_storyboard_tasks = set()
     threshold = utcnow() - timedelta(seconds=settings.worker_stale_seconds)
     async with session_factory() as session:
         from .export_state import reconcile_export_failures
@@ -251,7 +263,8 @@ async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], que
                 # supports business-ID lookup, but does not promise deduplication.
                 model.status = "queued"
                 model.phase = "queued"
-                model.started_at = None
+                if model.kind != "video":
+                    model.started_at = None
                 model.attempt += 1
                 resumed += 1
             else:
@@ -292,6 +305,7 @@ async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], que
                     if line and line.deleted_at is None:
                         line.generation_status = "failed"
                         line.generation_error = model.error
+                        failed_storyboard_tasks.add(line.project_task_id)
                 elif model.kind in {"export", "mv_export"}:
                     from .models import MaterialExportModel
 
@@ -325,6 +339,9 @@ async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], que
             model.heartbeat_at = None
             model.lease_expires_at = None
         await session.commit()
+    # Refresh after releasing the job locks, just as on normal prompt completion.
+    for task_id in failed_storyboard_tasks:
+        await _refresh_storyboard_status_for_task(task_id)
     return resumed, failed
 
 
@@ -364,7 +381,7 @@ def _runner(job: Job):
     raise RuntimeError(f"unsupported worker job kind: {job.kind}")
 
 
-async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency: int, queue: str = "") -> None:
+async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency: int, queue: str = "", *, stop: asyncio.Event | None = None) -> None:
     validate_runtime_security()
     await init_database()
     worker_id = f"worker-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -386,10 +403,12 @@ async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency:
     resumed, failed = await _recover_stale(kinds, providers, queue)
     if resumed or failed:
         logger.warning("recovered stale jobs: resumed=%s failed=%s", resumed, failed)
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for name in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(name, stop.set)
+    standalone = stop is None
+    if stop is None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for name in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(name, stop.set)
     active: set[asyncio.Task] = set()
     owned = {}
 
@@ -549,12 +568,14 @@ async def serve(kinds: tuple[str, ...], providers: tuple[str, ...], concurrency:
         await update_instance("drained")
         instance_heartbeat_task.cancel()
         await asyncio.gather(instance_heartbeat_task, return_exceptions=True)
-        await close_redis()
+        if standalone:
+            await close_redis()
         all_in_one._worker_polling.reset(polling_token)
         all_in_one._video_traffic.reset(traffic_token)
         all_in_one._poll_client.reset(client_token)
         await poll_client.aclose()
-        await close_database()
+        if standalone:
+            await close_database()
 
 
 def main() -> None:

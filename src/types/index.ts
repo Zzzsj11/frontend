@@ -412,6 +412,8 @@ export interface RandomGeneralStoryboardRequest {
 }
 
 export interface GeneralStoryboardResult {
+  serverManaged?: boolean
+  status?: string
   taskId: string
   title: string
   cast: string[]
@@ -484,4 +486,18 @@ export interface AdminNavGroup {
   key: string
   label: string
   items: AdminNavItem[]
+}
+
+export interface StoryboardBatchProgress {
+  batchId: string
+  kind: 'video' | 'storyboard_line'
+  groupCount: number
+  total: number
+  queued: number
+  running: number
+  succeeded: number
+  failed: number
+  reconciling: number
+  needsReview: number
+  terminal: boolean
 }

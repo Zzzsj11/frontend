@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .agent_attribution import current_agent_attribution, require_generation_attribution
+from .agent_attribution import current_agent_attribution, current_test_run_id, require_generation_attribution
 from .auth import CurrentUser
 from .config import settings
 from .database import database_session
@@ -595,33 +595,37 @@ async def sync_generation_job(job_id: str, request: Request, user: CurrentUser, 
     succeeded = provider_status in {"SUCCESS", "SUCCEEDED", "SUCCEED", "COMPLETED", "READY"}
     failed = provider_status in {"FAILED", "CANCELLED", "CANCELED", "ERROR", "REQUEST MODERATED", "CONTENT MODERATED"} or "FAIL" in provider_status
     action = "unchanged"
-    if succeeded and model.status != "succeeded":
+    from .all_in_one import confirmed_failure
+
+    if model.provider == "all-in-one" and model.kind == "video" and data.get("id") != model.provider_task_id:
+        raise HTTPException(502, "平台响应与原工单 ID 不一致")
+    if failed and model.provider == "all-in-one" and not confirmed_failure(model.provider_task_id, data):
+        await db.refresh(model, with_for_update=True)
+        if model.status != "succeeded" and not model.worker_id and (model.request or {}).get("_verifiedFailureTaskId") != model.provider_task_id:
+            from .jobs import record_media_usage
+
+            model.status, model.phase = "failed", "manual_review"
+            model.error = "平台已受理，结果或费用待核对，请核查原任务"
+            model.request = {**(model.request or {}), "_providerTerminalResponse": data}
+            await record_media_usage(
+                db, model, data.get("usage") or {}, model.provider_task_id, f"generation_{model.kind}_failed", model.provider, (model.request or {}).get("model", "")
+            )
+            action = "requires_reconciliation"
+    elif succeeded and model.status != "succeeded":
         job = await job_manager.get(job_id)
         if job:
             result = await store_provider_result(job, data)
             await job_manager.finalize_success(job, result)
             action = "recovered"
-    elif failed and model.status != "failed":
+    elif failed and model.status != "failed" and not (model.kind == "video" and model.provider == "all-in-one" and model.status == "succeeded"):
         job = await job_manager.get(job_id)
         if job:
             await job_manager.finalize_failure(job, str(data.get("failReason") or f"供应商任务状态：{provider_status}"))
             action = "failed"
     elif (succeeded or failed) and model.provider == "all-in-one" and model.kind == "video":
-        from .video_billing import reconcile_video_job
+        from .video_billing import apply_platform_video_bill
 
-        # 只查询并刷新已存在任务的结算，不重复生成、下载或创建素材。
-        reported = data.get("usage") or {}
-        if isinstance(reported.get("platformBilling"), dict):
-            await db.execute(select(GenerationJobModel.id).where(GenerationJobModel.id == model.id).with_for_update())
-            await db.refresh(model)
-            model.result = {**(model.result or {}), "usage": reported}
-            model.request = {**(model.request or {}), "_providerTerminalResponse": data}
-            from .jobs import record_media_usage
-
-            await record_media_usage(db, model, reported, model.provider_task_id, f"generation_{model.kind}", "all-in-one", str((model.request or {}).get("model") or ""))
-            await db.flush()
-            await reconcile_video_job(db, model)
-            action = "billing_refreshed"
+        action = await apply_platform_video_bill(db, model.id, model.provider_task_id, data)
     elif not succeeded and not failed and model.status in {"queued", "running"}:
         if await job_manager.resume_one(job_id, resume_generation):
             action = "resumed"
@@ -654,7 +658,7 @@ async def image_billing(user: CurrentUser, db: AsyncSession = Db, username: str 
         q = q.where(TokenUsageModel.generation_origin == origin)
     rows = (await db.execute(q.order_by(TokenUsageModel.created_at.desc(), TokenUsageModel.id).offset(offset).limit(limit))).all()
     return [
-        dict(username=name, jobId=job, model=model, agentName=agent, agentRunId=run, origin=source, points=points if status == "settled" else None)
+        dict(username=name, jobId=job, model=model, agentName=agent, agentRunId=run, origin=source, billingStatus=status, points=points if status == "settled" else None)
         for name, job, model, agent, run, source, status, points in rows
     ]
 
@@ -691,6 +695,8 @@ def _video_rate_json(record: VideoBillingRecordModel) -> dict:
     unit_label = "积分" if record.usage_type == "platform_points" else "100万 Token" if record.usage_type == "completion_tokens" else "秒"
     if record.billing_status == "pending":
         rate_label = "待平台结算，预占不是扣费"
+    elif record.billing_status == "expired":
+        rate_label = "结算已过期，预占已释放，金额待核实"
     elif not unit_price:
         rate_label = "暂不计费"
     elif discount_label:
@@ -754,6 +760,7 @@ async def video_billing(
                 "generationOrigin": job.generation_origin,
                 "agentName": job.agent_name,
                 "agentRunId": job.agent_run_id,
+                "testRunId": job.test_run_id,
                 "userId": record.user_id,
                 "username": username or "-",
                 "projectId": record.project_id,
@@ -953,6 +960,7 @@ async def video_billing_detail(record_id: str, user: CurrentUser, db: AsyncSessi
         "generationOrigin": job.generation_origin,
         "agentName": job.agent_name,
         "agentRunId": job.agent_run_id,
+        "testRunId": job.test_run_id,
         "providerTaskId": job.provider_task_id,
         "status": job.status,
         "error": job.error or "",
@@ -1128,6 +1136,7 @@ def _llm_call_summary(x: LlmCallLogModel) -> dict:
         "generationOrigin": x.generation_origin,
         "agentName": x.agent_name,
         "agentRunId": x.agent_run_id,
+        "testRunId": x.test_run_id,
         "createdAt": iso(x.created_at),
     }
 
@@ -2241,6 +2250,7 @@ async def prompt_optimizer_create(payload: PromptOptimizerRunIn, request: Reques
         generation_origin=origin,
         agent_name=agent_name,
         agent_run_id=agent_run_id,
+        test_run_id=current_test_run_id(),
     )
     db.add(item)
     await db.flush()

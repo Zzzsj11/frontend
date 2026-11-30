@@ -140,8 +140,8 @@ class Settings:
         60,
         min(3600, int(os.getenv("STORYBOARD_LINE_TIMEOUT_SECONDS", str(STORYBOARD_LINE_TIMEOUT_SECONDS)))),
     )
-    export_concurrency: int = max(1, min(20, int(os.getenv("EXPORT_CONCURRENCY", "20"))))
-    export_per_user_concurrency: int = max(1, min(20, int(os.getenv("EXPORT_PER_USER_CONCURRENCY", "20"))))
+    export_concurrency: int = max(1, min(5, int(os.getenv("EXPORT_CONCURRENCY", "5"))))
+    export_per_user_queue_limit: int = max(1, min(100, int(os.getenv("EXPORT_PER_USER_QUEUE_LIMIT", "100"))))
     # 单个素材导出任务最多同时拉取 20 个源文件；下载过程按 1 MiB 分块落盘，不整文件驻留内存。
     export_download_concurrency: int = max(1, min(20, int(os.getenv("EXPORT_DOWNLOAD_CONCURRENCY", "20"))))
     export_upload_concurrency: int = max(1, min(8, int(os.getenv("EXPORT_UPLOAD_CONCURRENCY", "4"))))
@@ -162,7 +162,7 @@ class Settings:
     # v2 将大纲限制为紧凑决策协议；设为 v1 可无迁移快速回滚旧提示词链路。
     outline_protocol_version: str = os.getenv("OUTLINE_PROTOCOL_VERSION", "v2").lower()
     image_generation_concurrency: int = max(1, min(1000, int(os.getenv("IMAGE_GENERATION_CONCURRENCY", "200"))))
-    video_generation_concurrency: int = max(1, min(1000, int(os.getenv("VIDEO_GENERATION_CONCURRENCY", "200"))))
+    video_queue_limit_per_user: int = max(1, int(os.getenv("VIDEO_QUEUE_LIMIT_PER_USER", "10000")))
     # 图片/视频共用同一个上游账户并发池，避免两类各 200 时合计超发。
     provider_generation_worker_concurrency: int = max(1, min(200, int(os.getenv("PROVIDER_GENERATION_WORKER_CONCURRENCY", "200"))))
     image_result_processing_concurrency: int = max(1, min(100, int(os.getenv("IMAGE_RESULT_PROCESSING_CONCURRENCY", "40"))))

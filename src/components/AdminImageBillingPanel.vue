@@ -10,6 +10,7 @@ interface Row {
   origin: string
   agentName: string
   agentRunId: string
+  billingStatus: string | null
   points: string | null
 }
 const username = ref('')
@@ -71,7 +72,15 @@ onMounted(() => load())
             <td>{{ row.username }}</td>
             <td>{{ row.jobId }}</td>
             <td>{{ row.model }}</td>
-            <td>{{ row.points === null ? '待结算' : Number(row.points) }}</td>
+            <td>
+              {{
+                row.billingStatus === 'expired'
+                  ? '结算已过期'
+                  : row.points === null
+                    ? '待结算'
+                    : Number(row.points)
+              }}
+            </td>
             <td>{{ row.origin === 'agent_test' ? 'Agent 开发测试' : '正常业务' }}</td>
             <td>{{ row.agentName }} {{ row.agentRunId }}</td>
           </tr>

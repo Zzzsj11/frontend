@@ -39,6 +39,9 @@ const money = (value: number) => `¥${value.toFixed(6)}`
               </template>
             </b>
           </div>
+          <div v-if="detail.testRunId">
+            <span>测试批次</span><b>{{ detail.testRunId }}</b>
+          </div>
           <div>
             <span>供应商任务</span><b>{{ detail.providerTaskId || '-' }}</b>
           </div>
@@ -85,7 +88,11 @@ const money = (value: number) => `¥${value.toFixed(6)}`
           <div>
             <span>本次费用</span
             ><b class="amount">{{
-              detail.billingStatus === 'pending' ? '待平台结算' : money(detail.amount)
+              detail.billingStatus === 'expired'
+                ? '结算已过期，金额待核实'
+                : detail.billingStatus === 'pending'
+                  ? '待平台结算'
+                  : money(detail.amount)
             }}</b>
           </div>
           <div>

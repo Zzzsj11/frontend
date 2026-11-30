@@ -231,7 +231,7 @@ async def test_overdue_video_jobs_fail_after_twenty_minutes(client) -> None:
 
 
 @pytest.mark.asyncio
-async def test_all_in_one_video_queue_has_two_hour_deadline() -> None:
+async def test_all_in_one_old_running_video_without_timestamps_uses_legacy_deadline(client) -> None:
     from app.database import session_factory
     from app.jobs import jobs
     from app.models import GenerationJobModel, utcnow
@@ -264,6 +264,48 @@ async def test_all_in_one_video_queue_has_two_hour_deadline() -> None:
         row = await db.get(GenerationJobModel, job_id)
         assert row is not None and row.status == "failed"
         assert "2小时" in row.error
+
+
+async def test_waiting_for_video_slot_does_not_consume_execution_deadline(client):
+    from app.database import session_factory
+    from app.jobs import jobs
+    from app.models import GenerationJobModel, utcnow
+    from app.providers import _remaining_video_job_timeout
+
+    old = utcnow() - timedelta(days=2)
+    recent = utcnow() - timedelta(minutes=3)
+    async with session_factory.begin() as db:
+        for key, status, submitted_at in [
+            ("waiting", "queued", None),
+            ("working", "running", recent),
+            ("resume", "queued", recent),
+            ("expired", "queued", old),
+        ]:
+            db.add(
+                GenerationJobModel(
+                    id="execution-clock-" + key,
+                    user_id="user-admin",
+                    kind="video",
+                    status=status,
+                    created_at=old,
+                    provider="all-in-one",
+                    provider_task_id="platform-" + key if submitted_at else None,
+                    provider_submitted_at=submitted_at,
+                    started_at=old if submitted_at else None,
+                )
+            )
+    await jobs.expire_overdue_video_jobs()
+    async with session_factory() as db:
+        for key, expected in [("waiting", "queued"), ("working", "running"), ("resume", "queued"), ("expired", "failed")]:
+            model = await db.get(GenerationJobModel, "execution-clock-" + key)
+            assert model.status == expected
+            remaining = _remaining_video_job_timeout(jobs._from_model(model))
+            if key == "waiting":
+                assert remaining == 7200
+            elif key == "expired":
+                assert remaining == 0
+            else:
+                assert 6950 < remaining < 7100
 
 
 def test_job_manager_applies_independent_model_execution_pools(monkeypatch) -> None:
@@ -1060,6 +1102,10 @@ async def test_recover_stale_jobs_resumes_recent_and_fails_orphans(client) -> No
         connection.close()
 
     _insert_job("job-orphan", status="running")
+    _insert_job("job-interrupted-submit", kind="video", status="running")
+    with sqlite3.connect(TEST_DB) as connection:
+        connection.execute("UPDATE generation_jobs SET phase = 'submitting_provider' WHERE id = 'job-interrupted-submit'")
+
     _insert_job("job-expired", status="running", provider_task_id="pt-old", created_at=datetime.now(timezone.utc) - timedelta(hours=3))
     _insert_job("job-resumable", status="running", provider_task_id="pt-new")
 
@@ -1070,7 +1116,8 @@ async def test_recover_stale_jobs_resumes_recent_and_fails_orphans(client) -> No
         return {"ok": True}
 
     result = await job_manager.recover_stale_jobs(fake_runner)
-    assert result == {"resumed": 1, "failed": 2}
+    assert result == {"resumed": 1, "failed": 3}
+    assert "核查原任务" in _job_row("job-interrupted-submit")["error"]
     for _ in range(100):
         if _job_row("job-resumable")["status"] == "succeeded":
             break

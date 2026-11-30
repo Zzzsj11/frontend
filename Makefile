@@ -19,8 +19,8 @@ lint-frontend:
 lint-backend:
 	cd backend && .venv/bin/ruff check app tests migrations
 	cd backend && .venv/bin/ruff format --check app tests migrations
-	backend/.venv/bin/ruff check scripts/local_runtime.py scripts/local_middleware_proof.py
-	backend/.venv/bin/ruff format --check scripts/local_runtime.py scripts/local_middleware_proof.py
+	backend/.venv/bin/ruff check scripts/local_runtime.py scripts/local_middleware_proof.py scripts/preflight.py scripts/release_bundle.py scripts/rollout_state.py
+	backend/.venv/bin/ruff format --check scripts/local_runtime.py scripts/local_middleware_proof.py scripts/preflight.py scripts/release_bundle.py scripts/rollout_state.py
 test: test-backend test-frontend
 test-backend:
 	cd backend && .venv/bin/pytest -q --cov=app --cov-report=term-missing --cov-fail-under=55
@@ -48,7 +48,9 @@ migration-head-check:
 test-middleware:
 	python3 scripts/local_runtime.py middleware
 # Native checks first; real PostgreSQL/Redis are disposable and never reused.
-preflight: preflight-lite test-middleware
-preflight-lite: lint migration-head-check test build
+preflight:
+	backend/.venv/bin/python scripts/preflight.py full
+preflight-lite:
+	backend/.venv/bin/python scripts/preflight.py lite
 remote-test:
 	npm run test:admin && npm run test:remote:all

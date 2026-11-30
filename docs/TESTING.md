@@ -57,6 +57,12 @@ PLAYWRIGHT_BASE_URL=http://127.0.0.1:5173 make smoke-real
 
 `make migration-check` 单独验证临时 PostgreSQL 的完整迁移。Dockerfile、系统依赖或容器行为变化时追加 `make docker-build`，使用唯一临时镜像标签并在结束后删除；日常全量检查不再重复构建应用镜像。实际服务器发布仍需构建和验证不可变版本镜像。
 
+本地预检并行运行前端和后端两个检查序列，各序列的检查顺序固定。同一工作区的两次预检会排队，避免同时写入覆盖率和构建产物。首次预检执行全部所选阶段，再次运行会逐阶段核对工作区（含未提交修改、新文件和删除）、锁文件、已安装的 Python/Node 依赖、工具链、环境变量以及本机测试配置。指纹一致并且对应输出完整时，复用上轮通过的阶段。删除或改写 `dist/` 或 `backend/.coverage` 会触发对应阶段重跑。仓库内容在验证期间发生变化会使整次预检失败。全量预检每次都用新的临时 PostgreSQL/Redis 运行中间件验收。
+
+`.codex-build/preflight/passed.json` 记录本轮完成的模式、输入指纹、阶段耗时和复用情况，失败时清除整轮通过记录。需要从头验证时运行 `PREFLIGHT_FRESH=1 make preflight`。这些记录仅供同一开发工作区复用，远程环境、权限和对应 Playwright 验收仍按发布流程单独执行。
+
+CI 的镜像矩阵通过发布 Compose 配置为本次 SHA 构建前后端，Trivy 检查相同的本地候选镜像。向 main 推送时，扫描通过的服务提供七天有效的 `mv-<服务>-git-<完整 SHA>` 构件，其中含镜像包、包校验和与镜像 ID。导入测试环境时先在解包目录执行 `sha256sum -c image.tar.sha256`，加载后比对 `docker image inspect` 的镜像 ID 和 `image.id`。测试端另行构建的镜像须按实际镜像摘要核验扫描结果。
+
 e2e 不在 preflight 内，按需触发：`test:e2e:user`（本地 mock 链路）约 6s；`test:admin` 约 10s；`test:remote:*` 分钟级；`test:e2e:real` 上限 90 分钟且产生真实费用。
 
 日常小改不必每次全量，按改动范围选最小验证集：
@@ -222,6 +228,10 @@ X-Test-Run-Id: mv-regression-20261117-a81f6d
 用量与文本调用日志直接保存来源、Agent 名称和批次；Worker 从持久工单恢复上下文。升级时能关联工单的历史日志按工单回填；无工单的历史调用来源不可推断，标为 `legacy_unknown`，不冒充普通业务。授权只能验证账号有测试资格，不能从没有来源头的普通交互中自动识别自动化客户端。
 
 刷新凭证按 family 轮换：旧凭证超过 5 秒缓冲窗口后被重用，会撤销该 family 的全部刷新凭证并提高账号访问凭证版本，已有 access token 随即失效；短窗口重复请求只拒绝，避免将多个页签的并发刷新立即判作盗用。测试不得输出原始凭证。
+
+### 测试服万片排队验收
+
+在测试服用 `scripts/staging-storyboard-capacity.sh` 作为 `release_bundle.py accept` 的验收命令。脚本只读核对实际发布版本、站点健康和账号额度分布，再以运行中的测试版后端镜像及同版本数据服务镜像启动临时 PostgreSQL / Redis。三个临时容器共享独立的 loopback 网络，数据库使用 tmpfs。万片随机与定制用例通过真实 API、禁网模型替身和专用测试账号验收，终止后只清理本次资源。
 
 ### 测试服视频并发联调
 

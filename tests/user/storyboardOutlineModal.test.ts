@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import StoryboardOutlineModal from '../../src/components/StoryboardOutlineModal.vue'
 import { useProjectStore } from '../../src/stores/project'
-import type { StoryBible } from '../../src/types'
 
 describe('StoryboardOutlineModal wardrobe groups', () => {
   beforeEach(() => setActivePinia(createPinia()))
@@ -34,8 +33,9 @@ describe('StoryboardOutlineModal wardrobe groups', () => {
     expect(document.body.querySelector('.policy')?.textContent).toBe(characterPolicy)
   })
 
-  it('shows atmosphere intent and the three-shot wardrobe range for general storyboards', async () => {
+  it('shows visual group labels in the scene and shot tabs', async () => {
     const store = useProjectStore()
+    store.activeStoryboardType = 'general'
     store.activeStoryBible = {
       version: 'story-bible-v6',
       logline: '雨夜重逢',
@@ -51,11 +51,30 @@ describe('StoryboardOutlineModal wardrobe groups', () => {
           },
         },
       ],
-      shots: [],
-    } as StoryBible
+      shots: [
+        {
+          index: 0,
+          stage: '开场',
+          shotType: 'character',
+          characterAction: '撑伞走过街口',
+          cameraPurpose: '缓慢推近',
+          wardrobeGroupIndex: 0,
+          wardrobeIntent: '风衣融入冷蓝雨夜',
+          materialDuration: 6,
+        },
+      ],
+    }
     store.outlineOpen = true
 
     mount(StoryboardOutlineModal, { attachTo: document.body })
+    await nextTick()
+
+    const shot = document.body.querySelector('.shot-contract')
+    expect(shot?.textContent).toContain('视觉组：1')
+    expect(shot?.textContent).toContain('视觉意境：风衣融入冷蓝雨夜')
+    expect(shot?.textContent).toContain('运镜：缓慢推近')
+    expect(shot?.textContent).toContain('时长：6 秒')
+
     const scenesButton = [...document.body.querySelectorAll('button')].find(
       (button) => button.textContent === '场景总览',
     )
@@ -63,7 +82,7 @@ describe('StoryboardOutlineModal wardrobe groups', () => {
     scenesButton?.click()
     await nextTick()
 
-    expect(document.body.textContent).toContain('服装组 1')
+    expect(document.body.textContent).toContain('视觉组 1')
     expect(document.body.textContent).toContain('镜头 1–3')
     expect(document.body.textContent).toContain('冷蓝雨夜、克制疏离')
     expect(document.body.textContent).toContain('深蓝防水风衣')

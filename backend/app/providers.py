@@ -20,7 +20,7 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from . import generation_context
-from .agent_attribution import current_agent_attribution
+from .agent_attribution import current_agent_attribution, current_test_run_id
 from .config import settings
 from .error_logging import _redact
 from .jobs import Job, jobs
@@ -231,7 +231,7 @@ def _headers(api_key: str, *, x_api_key: bool = False) -> dict[str, str]:
     if generation_context.current_agent() is not None:
         name, run = generation_context.current_agent() or ("", "")
     if run:
-        headers.update({"X-Agent-Name": name or "code-agent", "X-Agent-Run-Id": run, "X-Test-Run-Id": run})
+        headers.update({"X-Agent-Name": name or "code-agent", "X-Agent-Run-Id": run, "X-Test-Run-Id": current_test_run_id() or run})
     return headers
 
 
@@ -564,13 +564,14 @@ def _remaining_provider_timeout(job: Job, timeout_seconds: int) -> float:
 
 
 def _remaining_video_job_timeout(job: Job) -> float:
-    """Video SLA is end-to-end from local job creation, not provider acceptance."""
+    """Keep the original execution/polling budget across lease recovery and queue delays."""
     from .generation_constraints import video_job_timeout_seconds
 
     timeout_seconds = video_job_timeout_seconds(job.provider, job.request)
-    if job.created_at <= 0:
-        return float(timeout_seconds)
-    return max(0.0, timeout_seconds - (time.time() - job.created_at))
+    start = job.provider_submitted_at or job.started_at
+    if start is None and (job.provider_task_id or job.status == "running"):
+        start = job.created_at  # Historical rows without execution timestamps.
+    return max(0.0, timeout_seconds - (time.time() - start)) if start else float(timeout_seconds)
 
 
 def _result_semaphore(kind: str) -> asyncio.Semaphore:
@@ -1942,6 +1943,10 @@ async def check_existing_image(job: Job) -> dict[str, Any]:
     if status in {"FAILED", "CANCELLED", "CANCELED"} or "FAIL" in status:
         await jobs.record_provider_response(job, "terminal", data)
         error = _task_failure(data, status)
+        if job.provider == "all-in-one":
+            from .all_in_one import confirmed_failure
+
+            error.requires_reconciliation = not confirmed_failure(job.provider_task_id, data)
         error.provider, error.request_id = job.provider, job.provider_task_id
         error.usage = data.get("usage") or {}
         raise error

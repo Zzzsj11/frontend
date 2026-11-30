@@ -38,6 +38,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-mvagent}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mvagent}
       REDIS_URL: redis://redis:6379/0
+      VIDEO_QUEUE_LIMIT_PER_USER: ${VIDEO_QUEUE_LIMIT_PER_USER:-10000}
       VIDEO_TOTAL_SLOTS: ${VIDEO_TOTAL_SLOTS:-2000}
       VIDEO_MODEL_SLOTS: ${VIDEO_MODEL_SLOTS:-1000}
       DB_POOL_SIZE: ${API_DB_POOL_SIZE:-6}
@@ -99,6 +100,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-mvagent}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mvagent}
       REDIS_URL: redis://redis:6379/0
+      VIDEO_QUEUE_LIMIT_PER_USER: ${VIDEO_QUEUE_LIMIT_PER_USER:-10000}
       VIDEO_TOTAL_SLOTS: ${VIDEO_TOTAL_SLOTS:-2000}
       VIDEO_MODEL_SLOTS: ${VIDEO_MODEL_SLOTS:-1000}
       DB_POOL_SIZE: ${WORKER_DB_POOL_SIZE:-5}
@@ -155,7 +157,12 @@ services:
   worker-export:
     extends: worker-media
     stop_grace_period: 30m
-    command: ['--kinds', 'export,mv_export', '--concurrency', '${EXPORT_WORKER_CONCURRENCY:-20}']
+    command: ['--kinds', 'export', '--concurrency', '${EXPORT_WORKER_CONCURRENCY:-5}']
+
+  worker-render:
+    extends: worker-media
+    stop_grace_period: 30m
+    command: ['--kinds', 'mv_export', '--concurrency', '1']
 
   worker-chat:
     extends: worker-media

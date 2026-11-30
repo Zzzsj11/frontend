@@ -8,12 +8,12 @@ import tempfile
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import case, func, or_, select, update
@@ -24,6 +24,7 @@ from sqlalchemy.orm import load_only
 from .agent_attribution import require_generation_attribution
 from .auth import CurrentUser, hash_password, password_work, revoke_all_refresh_tokens, stream_session_active, user_public
 from .config import settings
+from .custom_storyboard import PROMPT_ADMISSION_LIMIT, pending_outlines
 from .database import database_session, session_factory
 from .error_logging import redact_error_text
 from .export_space import ExportSpace
@@ -32,8 +33,9 @@ from .generation_constraints import OUTLINE_STALE_SECONDS
 from .generation_timing import generation_elapsed_seconds
 from .image_download import sign_attachment_url
 from .image_model_policy import validate_image_selection
-from .jobs import Job, jobs
+from .jobs import Job, JobExpiredError, jobs
 from .material_filename import material_filename
+from .material_zip import stream_material_zip
 from .media_constraints import normalize_video_duration
 from .models import (
     AdminOperationLogModel,
@@ -86,6 +88,16 @@ from .schemas import (
 )
 from .storage import download_public_url_to_path, get_storage, is_user_owned_tos_url, safe_key
 from .story_bible import STORY_BIBLE_VERSION, build_ass_story_bible, build_general_story_bible, exact_durations
+from .storyboard_batch import (
+    StoryboardBatch,
+    creation_line,
+    creation_response,
+    dispatch_random_batch,
+    insert_random_videos,
+    random_video_templates,
+    validate_batch_attribution,
+)
+from .storyboard_batch_progress import batch_progress
 from .storyboard_options import load_general_storyboard_options, resolve_genre_cast_policy
 from .storyboard_prompt import (
     PROMPT_VERSION,
@@ -97,7 +109,7 @@ from .storyboard_prompt import (
     regenerate_ass_scene_segment,
 )
 from .token_usage import add_llm_call_log, add_token_usage, normalize_usage
-from .usage_quota import consume_daily_quota
+from .usage_quota import consume_daily_quota, reserve_video_admission
 from .video_prompt_policy import append_shot_quality_requirements
 
 router = APIRouter(prefix="/api")
@@ -597,7 +609,10 @@ async def delete_project(project_id: str, user: CurrentUser, db: AsyncSession = 
 @router.post("/projects/{project_id}/tasks", status_code=201)
 async def create_task(project_id: str, payload: TaskCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
     await owned_project(db, user.id, project_id)
-    item = ProjectTaskModel(id=uid("task"), project_id=project_id, **payload.model_dump())
+    data = payload.model_dump()
+    for server_field in ("creationRequestDigest", "creationBatchId", "serverManaged"):
+        data["storyboard_config"].pop(server_field, None)
+    item = ProjectTaskModel(id=uid("task"), project_id=project_id, **data)
     db.add(item)
     await db.commit()
     await db.refresh(item)
@@ -621,9 +636,10 @@ async def _create_general_task(
     overall_prompt: str,
     config: dict,
     cast_ids: list[str],
+    task_id: str | None = None,
 ) -> ProjectTaskModel:
     task = ProjectTaskModel(
-        id=uid("task"),
+        id=task_id or uid("task"),
         project_id=project_id,
         title=title,
         storyboard_type=storyboard_type,
@@ -649,9 +665,22 @@ def _validate_video_selection(model: AiModelModel, ratio: str, resolution: str) 
         raise HTTPException(422, "所选视频模型不支持当前画幅或清晰度")
 
 
-@router.post("/projects/{project_id}/storyboards/general", status_code=201)
-async def create_general_storyboard(project_id: str, payload: GeneralStoryboardCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
+@router.post("/projects/{project_id}/storyboards/general", status_code=201, dependencies=[Depends(validate_batch_attribution)])
+async def create_general_storyboard(
+    project_id: str,
+    payload: GeneralStoryboardCreate,
+    user: CurrentUser,
+    db: AsyncSession = Db,
+    compact: bool = False,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> dict:
     await owned_project(db, user.id, project_id)
+    batch = None
+    if compact:
+        batch = await StoryboardBatch.begin(db, user.id, project_id, "general", idempotency_key, payload)
+        existing = await batch.replay(db)
+        if existing:
+            return existing
     for code, modality in [(payload.image_model, "image"), (payload.video_model, "video")]:
         model = (
             await db.execute(
@@ -687,6 +716,14 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     config["total_duration"] = sum(durations)
+    text_models = None
+    humans_by_id = {human.id: human for human in visible}
+    selected_humans = [humans_by_id[cast_id] for cast_id in cast_ids]
+    if compact:
+        from .custom_storyboard import enqueue_custom_outline, reserve_custom_batch_quota, wake_managed_storyboard
+
+        text_models = await reserve_custom_batch_quota(db, user, payload.group_count, total)
+        config.update(serverManaged=True, creationRequestDigest=batch.digest, creationBatchId=batch.id)
     results = []
     for group_index in range(payload.group_count):
         title = title_base if payload.group_count == 1 else f"{title_base}-{group_index + 1:02d}"
@@ -694,6 +731,7 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
         task = await _create_general_task(
             db,
             project_id=project_id,
+            task_id=batch.task_ids[group_index] if batch else None,
             title=title,
             storyboard_type="general",
             status="parsed",
@@ -702,7 +740,7 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
             config=group_config,
             cast_ids=cast_ids,
         )
-        output = []
+        group_lines = []
         for index, duration in enumerate(durations):
             line = StoryboardLineModel(
                 id=uid("line"),
@@ -725,39 +763,44 @@ async def create_general_storyboard(project_id: str, payload: GeneralStoryboardC
                 generation_status="pending",
             )
             db.add(line)
-            await db.flush()
-            output.append(
-                {
-                    "id": line.id,
-                    "shotType": "empty",
-                    "plannedDuration": duration,
-                    "scenePrompt": "",
-                    "shotPrompt": "",
-                    "digitalHumanIds": [],
-                    "shotOptions": line.shot_options,
-                    "generationStatus": "pending",
-                }
-            )
+            group_lines.append(line)
+        if compact:
+            await enqueue_custom_outline(db, task, user, selected_humans, [line.id for line in group_lines], text_models)
         results.append(
             {
                 "taskId": task.id,
                 "projectId": project_id,
                 "title": title,
-                "status": "parsed",
+                "status": task.status,
                 "cast": cast_ids,
                 "totalDuration": sum(durations),
-                "storyboardConfig": group_config,
-                "lines": output,
+                "storyboardConfig": task.storyboard_config,
+                "lines": [creation_line(line) for line in group_lines] if not compact or group_index == 0 else [],
             }
         )
     await db.commit()
-    return {**results[0], "tasks": results, "groupCount": len(results)}
+    if compact:
+        await wake_managed_storyboard("general_outline")
+    return creation_response(results, compact)
 
 
-@router.post("/projects/{project_id}/storyboards/general/random", status_code=201)
-async def create_random_general_storyboard(project_id: str, payload: RandomGeneralStoryboardCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
+@router.post("/projects/{project_id}/storyboards/general/random", status_code=201, dependencies=[Depends(validate_batch_attribution)])
+async def create_random_general_storyboard(
+    project_id: str,
+    payload: RandomGeneralStoryboardCreate,
+    user: CurrentUser,
+    db: AsyncSession = Db,
+    compact: bool = False,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> dict:
     """Create same-prompt text-to-video lines without outline or scene generation."""
     await owned_project(db, user.id, project_id)
+    batch = None
+    if compact:
+        batch = await StoryboardBatch.begin(db, user.id, project_id, "general_random", idempotency_key, payload)
+        existing = await batch.replay(db)
+        if existing:
+            return existing
     model = (
         await db.execute(
             select(AiModelModel).where(
@@ -799,17 +842,28 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
         "character_prompt_policy": "video_model_random_v3",
         "outlineSkipped": True,
     }
+    if compact:
+        config.update(serverManaged=True, creationRequestDigest=batch.digest, creationBatchId=batch.id)
     results = []
     # Evenly distribute empty shots across the timeline instead of placing all
     # environment shots at the beginning.
     empty_positions = {min(total - 1, int(index * total / payload.empty_shot_count)) for index in range(payload.empty_shot_count)} if payload.empty_shot_count else set()
     shot_types = ["empty" if index in empty_positions else "character" for index in range(total)]
+    templates = []
+    job_ids = []
+    if compact:
+        from .main import require_active_model
+
+        model, provider = await require_active_model(db, payload.video_model, "video")
+        templates = await random_video_templates(db, user, payload, model, provider, durations, shot_types, {"empty": empty_prompt, "character": character_prompt})
+        await reserve_video_admission(db, user.id, count=total * payload.group_count)
     for group_index in range(payload.group_count):
         title = title_base if payload.group_count == 1 else f"{title_base}-{group_index + 1:02d}"
         group_config = {**config, "group_index": group_index + 1}
         task = await _create_general_task(
             db,
             project_id=project_id,
+            task_id=batch.task_ids[group_index] if batch else None,
             title=title,
             storyboard_type="general_random",
             status="ready",
@@ -818,7 +872,7 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
             config=group_config,
             cast_ids=[],
         )
-        output = []
+        group_lines = []
         for index, (duration, shot_type) in enumerate(zip(durations, shot_types, strict=True)):
             if shot_type == "empty":
                 prompt = empty_prompt
@@ -843,19 +897,9 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
                 generation_status="succeeded",
             )
             db.add(line)
-            await db.flush()
-            output.append(
-                {
-                    "id": line.id,
-                    "shotType": shot_type,
-                    "plannedDuration": duration,
-                    "scenePrompt": "",
-                    "shotPrompt": prompt,
-                    "digitalHumanIds": [],
-                    "shotOptions": options,
-                    "generationStatus": "succeeded",
-                }
-            )
+            group_lines.append(line)
+        if compact:
+            job_ids.extend(await insert_random_videos(db, user.id, task, group_lines, templates))
         results.append(
             {
                 "taskId": task.id,
@@ -864,12 +908,20 @@ async def create_random_general_storyboard(project_id: str, payload: RandomGener
                 "status": "ready",
                 "cast": [],
                 "totalDuration": sum(durations),
-                "storyboardConfig": group_config,
-                "lines": output,
+                "storyboardConfig": task.storyboard_config,
+                "lines": [creation_line(line) for line in group_lines] if not compact or group_index == 0 else [],
             }
         )
     await db.commit()
-    return {**results[0], "tasks": results, "groupCount": len(results)}
+    if compact:
+        await dispatch_random_batch(job_ids, templates[0])
+    return creation_response(results, compact)
+
+
+@router.get("/tasks/{task_id}/storyboard-batch-progress")
+async def get_storyboard_batch_progress(task_id: str, user: CurrentUser, db: AsyncSession = Db) -> dict:
+    task = await owned_task(db, user.id, task_id)
+    return await batch_progress(db, user.id, task)
 
 
 @router.get("/tasks/{task_id}")
@@ -1007,7 +1059,10 @@ async def update_task(task_id: str, payload: TaskUpdate, user: CurrentUser, db: 
     changes = payload.model_dump(exclude_unset=True)
     if "storyboard_config" in changes:
         await db.refresh(item, with_for_update=True)
-        changes["storyboard_config"] = {**(item.storyboard_config or {}), **(changes["storyboard_config"] or {})}
+        submitted = dict(changes["storyboard_config"] or {})
+        for server_field in ("creationRequestDigest", "creationBatchId", "serverManaged"):
+            submitted.pop(server_field, None)
+        changes["storyboard_config"] = {**(item.storyboard_config or {}), **submitted}
     for key, value in changes.items():
         setattr(item, key, value)
     await db.commit()
@@ -1321,6 +1376,9 @@ async def _run_general_outline_generation(
         task = await session.get(ProjectTaskModel, task_id)
         if not task or task.deleted_at is not None:
             return
+        managed = bool(job and job.request.get("initialLinesPending"))
+        if managed and job.request.get("initialOutlineApplied"):
+            return {"taskId": task.id, "storyBibleVersion": STORY_BIBLE_VERSION}
         config = dict(task.storyboard_config or {})
         empty_count = int(config.get("empty_shot_count", 0))
         character_count = int(config.get("character_shot_count", 0))
@@ -1379,6 +1437,11 @@ async def _run_general_outline_generation(
             .all()
         )
         await session.refresh(task, with_for_update=True)
+        if managed:
+            stored = await session.get(GenerationJobModel, job.id, with_for_update=True)
+            if not stored or stored.deleted_at or stored.worker_id != job.worker_id:
+                raise JobExpiredError("定制分镜大纲已删除或被其他 Worker 接管")
+            stored.request = {**stored.request, "initialOutlineApplied": True}
         done_config = dict(task.storyboard_config or {})
         done_config["total_duration"] = sum(durations)
         done_config["storyBible"] = story_bible
@@ -1435,6 +1498,8 @@ async def regenerate_storyboard_outline(task_id: str, user: CurrentUser, db: Asy
             .limit(1)
         ):
             raise HTTPException(409, "分镜大纲正在生成中，请等待本轮完成后再提交")
+    if (task.storyboard_config or {}).get("serverManaged") and task.status == "generating":
+        raise HTTPException(409, "后台正在生成本组初次提示词，请等待当前批次完成")
     cast_links = list(
         (await db.execute(select(ProjectCastModel).where(ProjectCastModel.project_task_id == task.id, ProjectCastModel.deleted_at.is_(None)).order_by(ProjectCastModel.sort_order)))
         .scalars()
@@ -1470,6 +1535,7 @@ async def regenerate_storyboard_outline(task_id: str, user: CurrentUser, db: Asy
 
     if task.storyboard_type == "general":
         config = dict(task.storyboard_config or {})
+        config.pop("serverManaged", None)
         shots_total = int(config.get("empty_shot_count", 0)) + int(config.get("character_shot_count", 0))
         progress = {"phase": "generating", "shotsDone": 0, "shotsTotal": shots_total, "startedAt": utcnow().isoformat()}
         job = await jobs.enqueue(
@@ -1893,7 +1959,7 @@ async def run_storyboard_job(job: Job) -> dict[str, Any]:
         # indefinitely in outlining/segment_retry after a durable job fails.
         # A single prompt-line failure is represented by that line and must not
         # be mislabeled as a whole-outline failure.
-        if job.kind == "storyboard_line":
+        if job.kind == "storyboard_line" or isinstance(exc, JobExpiredError):
             raise
         async with session_factory() as session:
             task = await session.get(ProjectTaskModel, task_id)
@@ -2559,7 +2625,9 @@ async def _refresh_storyboard_status(db: AsyncSession, task: ProjectTaskModel, *
         .scalars()
         .all()
     )
-    if statuses == {"succeeded"}:
+    if statuses & {"pending", "running"}:
+        task.status = "generating"
+    elif statuses == {"succeeded"}:
         task.status = "ready"
     elif {"succeeded", "failed"} <= statuses:
         task.status = "partial"
@@ -2635,7 +2703,7 @@ async def _running_line_count(db: AsyncSession, user_id: str) -> int:
     )
 
 
-async def _enqueue_storyboard_line(db, task, line, lines, force, user):
+async def _enqueue_storyboard_line(db, task, line, lines, force, user, *, prepaid_selection: dict | None = None):
     if task.storyboard_type == "ass" and (line.shot_options or {}).get("outlineStatus") in {"pending", "failed"}:
         raise HTTPException(422, "该分镜所在场景段尚未生成大纲，请先生成分镜大纲")
     if line.generation_status == "running":
@@ -2690,7 +2758,8 @@ async def _enqueue_storyboard_line(db, task, line, lines, force, user):
     ).hexdigest()
     if not force and line.generation_status == "succeeded" and line.prompt_context_hash == context_hash:
         return await line_json(db, line, [item.digital_human_id for item in line_cast])
-    await consume_daily_quota(db, user_id=user.id, category="chat", commit=False)
+    if prepaid_selection is None:
+        await consume_daily_quota(db, user_id=user.id, category="chat", commit=False)
     line.generation_status, line.generation_error = "running", None
     line.generation_attempt += 1
     queued = await jobs.enqueue(
@@ -2703,11 +2772,13 @@ async def _enqueue_storyboard_line(db, task, line, lines, force, user):
             "allowed_humans": allowed_humans,
             "context_hash": context_hash,
             "_provider": "internal",
+            **({"_managedStoryboard": True} if prepaid_selection is not None else {}),
         },
         user_id=user.id,
         project_id=task.project_id,
         project_task_id=task.id,
         storyboard_line_id=line.id,
+        text_model_selection=prepaid_selection,
     )
     queued.idempotency_key = f"storyboard:{line.id}:{context_hash}"
     persisted_job = await db.get(GenerationJobModel, queued.id)
@@ -2752,7 +2823,14 @@ async def _submit_storyboard_lines(db, task_id, line_ids, force, user, *, batch=
     by_id = {line.id: line for line in lines}
     if any(line_id not in by_id for line_id in line_ids):
         raise HTTPException(404, "分镜不存在或不属于指定子项目")
-    if await _running_line_count(db, user.id) + len(line_ids) > 100:
+    if await db.scalar(
+        pending_outlines()
+        .with_only_columns(GenerationJobModel.id)
+        .where(GenerationJobModel.project_task_id == task_id, GenerationJobModel.user_id == user.id, GenerationJobModel.status.in_(("queued", "running", "succeeded")))
+        .limit(1)
+    ):
+        raise HTTPException(409, "后台正在提交本组初次提示词，请等待当前批次完成")
+    if await _running_line_count(db, user.id) + len(line_ids) > PROMPT_ADMISSION_LIMIT:
         raise HTTPException(429, "同时进行的提示词生成已达上限（100 条），请等待部分完成后再试")
     accepted = [await _enqueue_storyboard_line(db, task, by_id[line_id], lines, force, user) for line_id in line_ids]
     await db.commit()
@@ -3022,130 +3100,163 @@ async def _run_material_export(export_id: str, job: Job) -> dict:
                 markdown.extend(["## 人物素材", ""])
             for human, filename in human_filenames:
                 markdown.extend([f"- {human['name']}：`characters/{filename}`", ""])
-            processed_assets = processed_bytes = known_total_bytes = 0
-            last_progress = 5
-            with tempfile.TemporaryDirectory(prefix=f"mvagent-export-{export_id}-") as temporary_directory:
-                temporary_path = Path(temporary_directory)
-                space = ExportSpace(temporary_path)
-                archive_path = temporary_path / f"{export_id}.zip"
-                # 并发下载到临时目录，完成后按清单顺序写入 ZIP，保证包内镜序稳定。
-                # 共用 AsyncClient 复用 TLS/HTTP 连接；文件仍流式落盘，提升并发不会线性放大内存。
-                in_flight: dict[int, float] = {}
-                download_slots = asyncio.Semaphore(settings.export_download_concurrency)
+            if settings.storage_backend == "oss":
 
-                async def download_one(position: int, item: dict) -> None:
-                    nonlocal processed_assets, processed_bytes, known_total_bytes, last_progress
-                    target = temporary_path / f"dl-{position:04d}"
-
-                    async def on_download(current: int, declared: int | None) -> None:
-                        nonlocal last_progress
-                        space.download(position, current, declared)
-                        in_flight[position] = current / declared if declared else 0.0
-                        progress = 5 + int(65 * (processed_assets + sum(in_flight.values())) / max(1, total_assets))
-                        if progress > last_progress:
-                            last_progress = progress
-                            await _set_export_progress(
-                                export_id,
-                                job,
-                                progress,
-                                f"正在下载素材 {processed_assets + 1}/{total_assets}",
-                                processed_assets=processed_assets,
-                                processed_bytes=processed_bytes + current,
-                                total_bytes=known_total_bytes + (declared or 0),
-                            )
-
-                    async with download_slots:
-                        for attempt in range(3):
-                            try:
-                                _, _, size = await download_public_url_to_path(
-                                    item["url"],
-                                    target,
-                                    progress_callback=on_download,
-                                    client=download_client,
-                                )
-                                break
-                            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
-                                target.unlink(missing_ok=True)
-                                in_flight.pop(position, None)
-                                if attempt == 2:
-                                    raise
-                                await asyncio.sleep(0.5 * (2**attempt))
-                    in_flight.pop(position, None)
-                    item["path"] = target
-                    processed_assets += 1
-                    processed_bytes += size
-                    known_total_bytes += size
-                    progress = 5 + int(65 * processed_assets / max(1, total_assets))
-                    last_progress = max(last_progress, progress)
+                async def report_assets(count: int, size: int) -> None:
+                    progress = 5 + int(80 * count / max(1, total_assets))
                     await _set_export_progress(
                         export_id,
                         job,
                         progress,
-                        f"已下载 {processed_assets}/{total_assets} 个素材",
-                        processed_assets=processed_assets,
-                        processed_bytes=processed_bytes,
-                        total_bytes=known_total_bytes,
+                        f"正在打包并上传 {count}/{total_assets}",
+                        processed_assets=count,
+                        processed_bytes=size,
                     )
 
-                limits = httpx.Limits(
-                    max_connections=settings.export_download_concurrency,
-                    max_keepalive_connections=settings.export_download_concurrency,
+                async def report_finishing(archive_bytes: int, source_bytes: int) -> None:
+                    await _set_export_progress(
+                        export_id,
+                        job,
+                        95,
+                        "正在确认素材包",
+                        archive_size=archive_bytes,
+                        processed_assets=total_assets,
+                        processed_bytes=source_bytes,
+                        total_bytes=source_bytes,
+                    )
+
+                archive_url, archive_size = await stream_material_zip(
+                    safe_key(f"users/{job.user_id}/exports/{job.project_task_id}", f"{export_id}-{job.attempt}.zip"),
+                    downloads,
+                    "\n".join(markdown),
+                    report_assets,
+                    report_finishing,
                 )
-                async with httpx.AsyncClient(timeout=180, follow_redirects=False, limits=limits) as download_client:
-                    async with asyncio.TaskGroup() as group:
-                        for position, item in enumerate(downloads):
-                            group.create_task(download_one(position, item))
-                # 打包 70–85%：按清单顺序写入（videos/01.mp4… 与镜序一致）
-                with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_STORED, allowZip64=True) as bundle:
-                    for written, item in enumerate(downloads, start=1):
-                        if item["path"].stat().st_size > space.output_limit(bundle.fp.tell()):
-                            raise ValueError("素材包超过服务器临时空间限额")
-                        await asyncio.to_thread(bundle.write, item["path"], item["arcname"])
-                        item["path"].unlink(missing_ok=True)
-                        space.inputs.pop(written - 1, None)
-                        progress = 70 + int(15 * written / max(1, total_assets))
+            else:
+                processed_assets = processed_bytes = known_total_bytes = 0
+                last_progress = 5
+                with tempfile.TemporaryDirectory(prefix=f"mvagent-export-{export_id}-") as temporary_directory:
+                    temporary_path = Path(temporary_directory)
+                    space = ExportSpace(temporary_path)
+                    archive_path = temporary_path / f"{export_id}.zip"
+                    # 并发下载到临时目录，完成后按清单顺序写入 ZIP，保证包内镜序稳定。
+                    # 共用 AsyncClient 复用 TLS/HTTP 连接；文件仍流式落盘，提升并发不会线性放大内存。
+                    in_flight: dict[int, float] = {}
+                    download_slots = asyncio.Semaphore(settings.export_download_concurrency)
+
+                    async def download_one(position: int, item: dict) -> None:
+                        nonlocal processed_assets, processed_bytes, known_total_bytes, last_progress
+                        target = temporary_path / f"dl-{position:04d}"
+
+                        async def on_download(current: int, declared: int | None) -> None:
+                            nonlocal last_progress
+                            space.download(position, current, declared)
+                            in_flight[position] = current / declared if declared else 0.0
+                            progress = 5 + int(65 * (processed_assets + sum(in_flight.values())) / max(1, total_assets))
+                            if progress > last_progress:
+                                last_progress = progress
+                                await _set_export_progress(
+                                    export_id,
+                                    job,
+                                    progress,
+                                    f"正在下载素材 {processed_assets + 1}/{total_assets}",
+                                    processed_assets=processed_assets,
+                                    processed_bytes=processed_bytes + current,
+                                    total_bytes=known_total_bytes + (declared or 0),
+                                )
+
+                        async with download_slots:
+                            for attempt in range(3):
+                                try:
+                                    _, _, size = await download_public_url_to_path(
+                                        item["url"],
+                                        target,
+                                        progress_callback=on_download,
+                                        client=download_client,
+                                    )
+                                    break
+                                except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                                    target.unlink(missing_ok=True)
+                                    in_flight.pop(position, None)
+                                    if attempt == 2:
+                                        raise
+                                    await asyncio.sleep(0.5 * (2**attempt))
+                        in_flight.pop(position, None)
+                        item["path"] = target
+                        processed_assets += 1
+                        processed_bytes += size
+                        known_total_bytes += size
+                        progress = 5 + int(65 * processed_assets / max(1, total_assets))
+                        last_progress = max(last_progress, progress)
+                        await _set_export_progress(
+                            export_id,
+                            job,
+                            progress,
+                            f"已下载 {processed_assets}/{total_assets} 个素材",
+                            processed_assets=processed_assets,
+                            processed_bytes=processed_bytes,
+                            total_bytes=known_total_bytes,
+                        )
+
+                    limits = httpx.Limits(
+                        max_connections=settings.export_download_concurrency,
+                        max_keepalive_connections=settings.export_download_concurrency,
+                    )
+                    async with httpx.AsyncClient(timeout=180, follow_redirects=False, limits=limits) as download_client:
+                        async with asyncio.TaskGroup() as group:
+                            for position, item in enumerate(downloads):
+                                group.create_task(download_one(position, item))
+                    # 打包 70–85%：按清单顺序写入（videos/01.mp4… 与镜序一致）
+                    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_STORED, allowZip64=True) as bundle:
+                        for written, item in enumerate(downloads, start=1):
+                            if item["path"].stat().st_size > space.output_limit(bundle.fp.tell()):
+                                raise ValueError("素材包超过服务器临时空间限额")
+                            await asyncio.to_thread(bundle.write, item["path"], item["arcname"])
+                            item["path"].unlink(missing_ok=True)
+                            space.inputs.pop(written - 1, None)
+                            progress = 70 + int(15 * written / max(1, total_assets))
+                            if progress > last_progress:
+                                last_progress = progress
+                                await _set_export_progress(
+                                    export_id,
+                                    job,
+                                    progress,
+                                    f"正在打包素材 {written}/{total_assets}",
+                                    processed_assets=processed_assets,
+                                    processed_bytes=processed_bytes,
+                                    total_bytes=known_total_bytes,
+                                )
+                        bundle.writestr("prompts.md", "\n".join(markdown).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+                    archive_size = archive_path.stat().st_size
+                    await _set_export_progress(export_id, job, 85, "正在上传压缩包", archive_size=archive_size)
+                    # 上传 85–99%：TOS data_transfer_listener 在 worker 线程回报字节数，主协程轮询折算进度
+                    upload_state = {"consumed": 0}
+
+                    def on_upload(consumed: int, _total: int) -> None:
+                        upload_state["consumed"] = consumed
+
+                    upload_task = asyncio.create_task(
+                        get_storage().put_file(
+                            safe_key(f"users/{job.user_id}/exports/{job.project_task_id}", f"{export_id}.zip"),
+                            archive_path,
+                            "application/zip",
+                            progress_callback=on_upload,
+                        )
+                    )
+                    while not upload_task.done():
+                        await asyncio.sleep(1.5)
+                        fraction = min(1.0, upload_state["consumed"] / max(1, archive_size))
+                        progress = 85 + int(14 * fraction)
                         if progress > last_progress:
                             last_progress = progress
                             await _set_export_progress(
                                 export_id,
                                 job,
                                 progress,
-                                f"正在打包素材 {written}/{total_assets}",
-                                processed_assets=processed_assets,
-                                processed_bytes=processed_bytes,
-                                total_bytes=known_total_bytes,
+                                "正在上传压缩包",
+                                archive_size=archive_size,
                             )
-                    bundle.writestr("prompts.md", "\n".join(markdown).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
-                archive_size = archive_path.stat().st_size
-                await _set_export_progress(export_id, job, 85, "正在上传压缩包", archive_size=archive_size)
-                # 上传 85–99%：TOS data_transfer_listener 在 worker 线程回报字节数，主协程轮询折算进度
-                upload_state = {"consumed": 0}
-
-                def on_upload(consumed: int, _total: int) -> None:
-                    upload_state["consumed"] = consumed
-
-                upload_task = asyncio.create_task(
-                    get_storage().put_file(
-                        safe_key(f"users/{job.user_id}/exports/{job.project_task_id}", f"{export_id}.zip"),
-                        archive_path,
-                        "application/zip",
-                        progress_callback=on_upload,
-                    )
-                )
-                while not upload_task.done():
-                    await asyncio.sleep(1.5)
-                    fraction = min(1.0, upload_state["consumed"] / max(1, archive_size))
-                    progress = 85 + int(14 * fraction)
-                    if progress > last_progress:
-                        last_progress = progress
-                        await _set_export_progress(
-                            export_id,
-                            job,
-                            progress,
-                            "正在上传压缩包",
-                            archive_size=archive_size,
-                        )
-                archive_url = await upload_task
+                    archive_url = await upload_task
             async with session_factory() as session:
                 export = await locked_export(session, job, export_id)
                 if not export or export.status not in {"running", "queued", "ready"}:
@@ -3196,22 +3307,23 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
     )
     if active_for_task:
         return material_export_public(active_for_task)
-    active_count = len(
-        list(
-            (
-                await db.execute(
-                    select(MaterialExportModel.id).where(
-                        MaterialExportModel.user_id == user.id,
-                        MaterialExportModel.export_kind == "materials",
-                        MaterialExportModel.status.in_(("queued", "running")),
-                        MaterialExportModel.deleted_at.is_(None),
-                    )
-                )
-            ).scalars()
+    waiting = (
+        select(func.count())
+        .select_from(MaterialExportModel)
+        .where(
+            MaterialExportModel.user_id == user.id,
+            MaterialExportModel.export_kind == "materials",
+            MaterialExportModel.deleted_at.is_(None),
+            MaterialExportModel.status == "queued",
         )
     )
-    if active_count >= settings.export_per_user_concurrency:
-        raise HTTPException(429, f"每个用户最多同时导出 {settings.export_per_user_concurrency} 个子项目")
+    if settings.job_execution_mode == "worker":
+        # The claim commits before the worker builds the manifest and publishes export progress.
+        waiting = waiting.join(GenerationJobModel, GenerationJobModel.id == MaterialExportModel.generation_job_id).where(
+            GenerationJobModel.status == "queued", GenerationJobModel.deleted_at.is_(None)
+        )
+    if await db.scalar(waiting) >= settings.export_per_user_queue_limit:
+        raise HTTPException(429, f"每个用户最多有 {settings.export_per_user_queue_limit} 个素材导出等待执行")
     # 清理同任务的历史已完成/已失败导出（每个子项目只保留最新一次）
     now = utcnow()
     await db.execute(

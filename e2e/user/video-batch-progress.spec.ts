@@ -42,6 +42,24 @@ test('completed videos become ready independently and reload only observes pendi
       submissions++
       return route.fulfill({ json: { count: 2, jobs: [{ id: 'job-one' }, { id: 'job-two' }] } })
     }
+    if (path.endsWith('/storyboard-batch-progress')) {
+      expect(route.request().headers()['x-polling']).toBe('1')
+      return route.fulfill({
+        json: {
+          batchId: 'fixture-batch',
+          kind: 'video',
+          groupCount: 100,
+          total: 10000,
+          queued: 8500,
+          running: 125,
+          succeeded: 1370,
+          failed: 5,
+          reconciling: 4,
+          needsReview: 1,
+          terminal: false,
+        },
+      })
+    }
     if (path === '/api/generations/status')
       return route.fulfill({
         json: route
@@ -95,6 +113,11 @@ test('completed videos become ready independently and reload only observes pendi
           store = useProjectStore(pinia)
         store.activeTaskId = 'video-fixture'
         store.activeStoryboardType = 'general_random'
+        if (restoring) {
+          const { useAuthStore } = await load('/src/stores/auth.ts')
+          useAuthStore(pinia).user = { id: 'fixture-user', username: 'fixture', role: 'user' }
+          store.activeStoryboardConfig = { serverManaged: true }
+        }
         // Use the production API mapper for persisted assets on reload.
         store.lines = restoring
           ? [
@@ -125,7 +148,12 @@ test('completed videos become ready independently and reload only observes pendi
   await expect(rows.nth(0).locator('.shot-thumb img')).toBeVisible()
   await expect(rows.nth(1)).toContainText('平台排队中')
   await expect(page.locator('.generation-progress')).toContainText('视频已完成 1/2')
+  await expect(page.getByRole('region', { name: '整批生成进度' })).toHaveCount(0)
   await mount(true)
+  const progress = page.getByRole('region', { name: '整批生成进度' })
+  await expect(progress).toContainText('100 组，共 10,000 条')
+  await expect(progress).toContainText('生成中 120')
+  await expect(progress).toContainText('待人工核对 1')
   await expect(rows.nth(1)).toContainText('平台排队中')
   expect(submissions).toBe(1)
   secondDone = true
