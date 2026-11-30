@@ -244,6 +244,7 @@ def main():
         output = run(
             [PYTHON, "-m", "alembic", "heads"],
             cwd=ROOT / "backend",
+            env=environment("heads", 1),
             capture_output=True,
             text=True,
         ).stdout

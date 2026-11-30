@@ -8,7 +8,9 @@
 
 ## 迁移后的应用回滚
 
-`rollback.sh` 自动设置 `RUN_MIGRATIONS=0`，部署叠加 `docker-compose.rollback.yml`，直接启动 ASGI 服务，跳过旧镜像中可能无条件执行迁移的入口脚本。green 和正式 backend 使用同一覆盖配置；worker 入口不执行迁移。数据库保留新版 revision，禁止为通过健康检查而清空 Alembic 版本号。
+上次成功切换为仅前端发布、且目标为该次切换前版本时，回滚脚本核对原前端镜像和运行基线，只切换前端。见[部署模式和末尾验收](DEPLOY-ROLLOUT.md#回滚)。
+
+完整应用回滚使用 `RUN_MIGRATIONS=0` 和 `docker-compose.rollback.yml`，直接启动 ASGI 服务，跳过旧镜像中可能无条件执行迁移的入口脚本。green 和正式 backend 使用同一覆盖配置，Worker 入口不执行迁移。数据库保留新版 revision，禁止为通过健康检查而清空 Alembic 版本号。
 
 回滚覆盖配置从发布检出的 `backend/app/proxy_entrypoint.py` 只读挂载 ASGI 入口。即使上一版本镜像没有该模块，容器仍按当前 Compose `frontend` 的 DNS 地址和显式 `TRUSTED_PROXY_NETWORKS` 识别代理，frontend 重建后的 IP 变化在 5 秒缓存到期后生效。
 

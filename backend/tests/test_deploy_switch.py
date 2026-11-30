@@ -208,3 +208,95 @@ def test_contending_deploy_fails_before_switch(tmp_path, deployment):
         _, error = held.communicate(timeout=12)
     assert held.returncode == 0, error
     assert json.loads((tmp_path / ".deployment/info.json").read_text())["version"] == "A"
+
+
+def test_versioned_frontend_rollout_can_resume_and_rollback_without_worker_restart(tmp_path, deployment):
+    root = Path(__file__).resolve().parents[2]
+    shutil.copy(root / "scripts" / "rollout_state.py", tmp_path / "scripts")
+    for script in ("validate-secret-layout.sh", "retire-legacy-service-cron.sh"):
+        stub = tmp_path / "scripts" / script
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    chown = tmp_path / "chown"
+    chown.write_text("#!/bin/sh\nexit 0\n")
+    chown.chmod(0o755)
+    secrets = tmp_path / "backend/.runtime_secrets.env"
+    secrets.parent.mkdir()
+    secrets.write_text("fixture-A")
+    (tmp_path / ".env.production").touch()
+    (tmp_path / ".gitignore").write_text("*\n!src/\n!src/**\n")
+    frontend = tmp_path / "src/test.ts"
+    frontend.parent.mkdir()
+    frontend.write_text("export default 1")
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "-q")
+    git("add", "-f", ".gitignore", "src/test.ts")
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", "A")
+    a = "git-" + git("rev-parse", "HEAD")
+    docker = tmp_path / "docker"
+    docker.write_text(
+        docker.read_text().replace(
+            'case "$*" in',
+            """case "$*" in
+    *"config --format json"*) printf '{"services":{"backend":{"image":"backend:%s","environment":{"JOB_EXECUTION_MODE":"inline"}},"frontend":{"image":"frontend:%s"}}}' "$RELEASE_VERSION" "$RELEASE_VERSION" ;;
+    *"image inspect -f "*) case "$5" in backend:*) echo backend-img ;; frontend:*) echo "${RETAGGED_FRONTEND:-frontend-img-$RELEASE_VERSION}";; esac ;;
+    *"ps --all -q"*) echo "core" ;;
+    "inspect core") python3 - <<'INVENTORY'
+import json,os
+front=os.environ.get("FRONT_VERSION") or open("front-version").read().strip()
+print(json.dumps([{"State":{"Running":True,"Health":{"Status":"healthy"}},
+    "Config":{"Labels":{"com.docker.compose.service":k,"com.docker.compose.oneoff":str(k==os.getenv("ONEOFF_SERVICE"))}},"Id": k+("-"+front if k=="frontend" else ""),
+    "Image": "frontend-img-"+front if k=="frontend" else k+"-img"}
+    for k in ("frontend","backend","postgres","redis")]))
+INVENTORY
+    ;;
+    *"exec -T postgres sh -ec "*) echo fixture-migration ;;
+    *"up -d --wait --no-deps --no-build --pull never frontend"*|*"up -d --remove-orphans"*) echo "$RELEASE_VERSION" >front-version ;;
+""",
+        )
+    )
+    env = {**deployment, "DEPLOY_ENV": "production"}
+    assert (result := deploy(tmp_path, env, a)).returncode == 0, result.stderr
+    frontend.write_text("export default 2")
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@localhost", "commit", "-qam", "B")
+    b = "git-" + git("rev-parse", "HEAD")
+    info = tmp_path / ".deployment/info.json"
+    calls = Path(env["CALLS"])
+    fast = {**env, "DEPLOY_MODE": "frontend-only"}
+    secrets.write_text("fixture-B")
+    calls.write_text("")
+    result = deploy(tmp_path, fast, b)
+    assert result.returncode and "configuration, secrets or backend changed" in result.stderr
+    assert " up -d " not in calls.read_text()
+    secrets.write_text("fixture-A")
+    result = deploy(tmp_path, {**fast, "ONEOFF_SERVICE": "backend"}, b)
+    assert result.returncode and "running one-off container" in result.stderr
+    assert " up -d " not in calls.read_text()
+    expected = {**fast, "DEPLOY_EXPECT_FRONTEND_IMAGE_ID": "wrong", "DEPLOY_EXPECT_BACKEND_IMAGE_ID": "backend-img"}
+    result = deploy(tmp_path, expected, b)
+    assert result.returncode and "accepted test images" in result.stderr
+    calls.write_text("")
+    result = deploy(tmp_path, {**fast, "FAILURE": "frontend"}, b)
+    assert result.returncode and json.loads(info.read_text())["version"] == a
+    assert "up -d --wait --no-deps --no-build --pull never frontend" in calls.read_text() and "--force-recreate" not in calls.read_text()
+    resume = {**env, "DEPLOY_MODE": "resume-acceptance"}
+    calls.write_text("")
+    result = deploy(tmp_path, {**resume, "FRONT_VERSION": a}, b)
+    assert result.returncode and "Unexpected running image" in result.stderr
+    assert (result := deploy(tmp_path, resume, b)).returncode == 0, result.stderr
+    assert " up -d " not in calls.read_text() and " pull" not in calls.read_text()
+    state = json.loads(info.read_text())
+    assert state["version"] == b and state["previous"] == a and state["deployMode"] == "frontend-only"
+    assert (result := deploy(tmp_path, fast, b)).returncode == 0, result.stderr
+    assert json.loads(info.read_text())["previous"] == a
+    calls.write_text("")
+    result = deploy(tmp_path, {**env, "RETAGGED_FRONTEND": "other-image"}, "--previous", "rollback.sh")
+    assert result.returncode and "previously accepted image" in result.stderr
+    assert " up -d " not in calls.read_text()
+    result = deploy(tmp_path, env, "--previous", "rollback.sh")
+    assert result.returncode == 0, result.stderr
+    assert "--force-recreate" not in calls.read_text() and "docker-compose.rollback.yml" not in calls.read_text()
+    assert json.loads(info.read_text())["version"] == a

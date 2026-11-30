@@ -21,7 +21,7 @@
 
 本手册环境表与发布规则优先于早期部署报告中的历史“测试服务器”称呼。
 
-2026-10-19 起使用正式域名 `mv.epaipix.com`，HTTP `80` 自动跳转 HTTPS `443`。新媒体按环境写入 OSS，详见[存储配置](#oss-媒体存储与素材导出)；历史 TOS 对象保留原址。当前发布方式是在服务器从 Git 获取指定提交，并在服务器本地构建带 Git SHA 的版本化镜像。
+2026-10-19 起使用正式域名 `mv.epaipix.com`，HTTP `80` 自动跳转 HTTPS `443`。新媒体按环境写入 OSS，详见[存储配置](#oss-媒体存储与素材导出)；历史 TOS 对象保留原址。两台服务器从 Git 获取同一提交。测试环境验证带完整 SHA 的镜像，正式环境导入验收过的镜像包。
 
 ## 1. 部署原则
 
@@ -357,7 +357,7 @@ git rev-parse HEAD
 ssh mv-agent-test 'cd /opt/mv-agent-frontend && git rev-parse HEAD && git status --short'
 ```
 
-### 5.3 构建版本化镜像并部署
+### 5.3 在测试环境构建版本化镜像并部署
 
 ```bash
 cd /opt/mv-agent-frontend
@@ -378,9 +378,11 @@ DEPLOY_ENV=production ./scripts/deploy-local-images.sh
 
 首次跨过数据库版本 `eb617531ca10` 时，镜像构建完成后先优雅排空并停止旧 `worker-image`，确认旧实例已停止再启动 green 执行迁移。Worker 模式下 API 仍会持久化受理图片请求，新 Worker 启动后消费积压，详见[分镜当前图片的唯一约束](ROLLBACK.md#分镜当前图片的唯一约束)。
 
-部署脚本会无条件重建 backend 与全部 Worker。原因是运行时 Secret 虽以只读文件挂载，但应用只在进程启动时加载；即使镜像版本未变化，Key 轮换也必须启动新进程才能生效。
+默认完整发布会重建 backend 与全部 Worker。原因是运行时 Secret 虽以只读文件挂载，但应用只在进程启动时加载；即使镜像版本未变化，Key 轮换也必须启动新进程才能生效。
 
-单机 Worker 按 `chat → storyboard → image → media → export` 逐类排空和重建，不同时替换各类进程。SIGTERM 后旧进程停止领取并等待在途任务，Compose 宽限期分别为 2、10、20、30 分钟；这期间新提交仍保留在 PostgreSQL 队列。管理后台“服务器监控”可查看 `draining` 和在途数量。gpt-image-2 与 Seedance 创建请求使用按本地工单 ID 派生并预先持久化的稳定 `Idempotency-Key`，提交窗口中断后可安全恢复；未声明幂等能力的其他供应商仍进入人工核对而不是自动重提。
+正常 Worker 模式按 `chat → storyboard → image → media → export → render → wan → seedance` 逐类排空和重建，不同时替换各类进程。SIGTERM 后旧进程停止领取并等待在途任务，Compose 宽限期分别为 2、10、20、30 分钟；这期间新提交仍保留在 PostgreSQL 队列。管理后台“服务器监控”可查看 `draining` 和在途数量。gpt-image-2 与 Seedance 创建请求使用按本地工单 ID 派生并预先持久化的稳定 `Idempotency-Key`，提交窗口中断后可安全恢复；未声明幂等能力的其他供应商仍进入人工核对而不是自动重提。
+
+仅前端发布与末尾验收续跑使用独立入口，前置条件、失败处理和回滚见[切换与续验收](DEPLOY-ROLLOUT.md)。
 
 切换期间新旧 backend 短暂共存并共同承接流量（共享同一数据库），因此每次发布必须保持 API 向后兼容；数据库迁移遵循 expand/contract。
 
@@ -393,6 +395,47 @@ docker system df
 ```
 
 不要在构建未结束时重复启动第二次构建。失败时先保留完整日志，根据“8. 排障”处理。
+
+### 5.4 封存测试验收结果并晋级正式
+
+两端使用同一 Git 提交和相同的镜像命名空间。测试镜像可以来自 §5.3 的构建，也可以导入同一 SHA 的 CI 候选；采用 CI 镜像时，校验两个归档的 SHA-256 与 image.id，配置本环境 Secret，执行 `DEPLOY_ENV=production python3 scripts/configure-single-platform.py` 准备平台配置，再使用 `DEPLOY_SKIP_PULL=1 scripts/deploy.sh "git-$sha"` 发布测试。业务验收覆盖本次实际改动。
+
+在测试机的干净检出中运行下面的命令，使用无交互的可执行业务验收脚本，脚本失败时须返回非零退出码。调用方可在其中运行已有远程 E2E，凭据保存在测试环境。核验程序持有本机发布锁，调用线上健康检查和业务验收，在验收前后对照前后端和启用的 Worker 镜像、容器及数据库迁移版本与本机的发布记录。只有按正常拓扑完成发布的版本可封存。涉及真实生成时，沿用本次唯一 Agent 验收批次和三个归因请求头。重跑先核对该批次已有工单、归档与费用。镜像包放在源码树外的数据盘，各批次使用新目录。
+
+```bash
+sha=$(git rev-parse HEAD)
+read -r -p '本次业务验收脚本的绝对路径: ' checks
+batch="${sha}-$(date -u +%Y%m%dT%H%M%SZ)"
+bundle="/data/mv-agent-maintenance/accepted/$batch"
+printf 'sha=%s\nbatch=%s\n' "$sha" "$batch"
+python3 scripts/release_bundle.py accept "$sha" "$bundle" -- "$checks"
+```
+
+保存测试提交、批次名及成功输出的 **receipt SHA-256** 到本次发布记录。包中有 `images.tar` 和 `receipt.json`。收据记录完整提交、镜像标签、两个不可变镜像 ID、归档哈希、测试环境、验收时间和发布模式。测试机随后可以继续发布其他版本。
+
+获得本次正式发布授权后，从受信 SSH 通道复制这两个文件。下面的命令在具备两端权限的发布机运行，正式机用自己的数据盘目录。已有内网直传通道时可直接复制同一目录。重复传输只影响接收目录，正式导入前会再次校验整个归档。
+
+```bash
+read -r -p '测试发布记录中的批次名（SHA-UTC时间）: ' batch
+[[ "$batch" =~ ^[0-9a-f]{40}-[0-9]{8}T[0-9]{6}Z$ ]] || exit 1
+bundle="/data/mv-agent-maintenance/accepted/$batch"
+incoming="/var/lib/docker/mv-agent-maintenance/release-transfers/$batch"
+ssh root@120.24.38.200 "install -d -m 700 '$incoming'"
+scp -3 "root@120.77.71.145:$bundle/images.tar" "root@120.24.38.200:$incoming/"
+scp -3 "root@120.77.71.145:$bundle/receipt.json" "root@120.24.38.200:$incoming/"
+```
+
+在正式机按 §5.2 检出完整 SHA，按本次变更完成数据库备份与配置准备。使用先前独立保存的测试收据校验值，执行：
+
+```bash
+sha=$(git rev-parse HEAD)
+read -r -p '测试发布记录中的批次名: ' batch
+read -r -p '测试发布记录中的 receipt SHA-256: ' receipt_sha256
+incoming="/var/lib/docker/mv-agent-maintenance/release-transfers/$batch"
+python3 scripts/release_bundle.py promote "$sha" "$incoming" "$receipt_sha256"
+```
+
+晋级入口检查环境和域名、工作区、提交、收据、归档与镜像 ID，全量模式先准备本环境平台配置，再经 `scripts/deploy.sh` 切换，完成后复核运行镜像并执行线上健康检查。正式业务验收按第 6 节执行。断点续验收只用于已形成切换检查点的版本，见[切换与续验收](DEPLOY-ROLLOUT.md)。
 
 ## 6. 发布后验证
 

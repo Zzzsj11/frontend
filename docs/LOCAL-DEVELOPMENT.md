@@ -14,6 +14,8 @@ make preflight         # 追加临时 PostgreSQL/Redis 集成验收
 
 从 `main` 创建 `codex/feature-*` 或 `codex/fix-*` 分支；小步提交；数据库变更通过 Alembic。提交前运行 `make preflight-lite`，发布前运行完整 `make preflight` 和对应 e2e。按改动范围选择验证集见 [测试指南](TESTING.md)。
 
+提交前与发布前可连续执行轻量、完整预检。前后端并行，完整预检会复用同工作区已通过且指纹一致的本机阶段，并单独运行临时数据库和队列验收。阶段耗时、强制重跑方式和构建产物检查见[测试指南](TESTING.md#耗时与针对性验证)。
+
 ## 临时依赖与退出清理
 
 | 入口                     | 运行方式                                           | 结束后                              |
