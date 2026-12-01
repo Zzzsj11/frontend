@@ -38,8 +38,8 @@ async def snapshot_text_selection(db: AsyncSession, user_id: str, kind: str) -> 
     return {"model": model, "channel": None}
 
 
-async def apply_media_preference(db: AsyncSession, user_id: str, modality: str, payload, *, catalogs: dict | None = None) -> None:
-    selection = await read_selection(db, user_id, modality)
+async def apply_media_preference(db: AsyncSession, user_id: str, modality: str, payload, *, catalogs: dict | None = None, preserve_selection: bool = False) -> None:
+    selection = None if preserve_selection else await read_selection(db, user_id, modality)
     if getattr(payload, "require_requested_route", False):
         if not payload.model or not payload.channel:
             raise HTTPException(422, "指定路由需要同时提供模型与渠道")

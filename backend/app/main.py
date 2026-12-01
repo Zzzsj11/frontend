@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import UnidentifiedImageError
+from pydantic import ValidationError
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
@@ -868,7 +869,48 @@ async def create_video_generation(payload: VideoGenerationCreate, user: CurrentU
     return job.public()
 
 
-async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserModel, db: AsyncSession, *, catalogs: dict | None = None) -> Job:
+@app.post("/api/generations/videos/{job_id}/retry", status_code=202, dependencies=[Depends(require_generation_attribution)])
+async def retry_video_creation(
+    job_id: str,
+    user: CurrentUser,
+    request_id: Annotated[str, Query(min_length=1, max_length=160)],
+    db: AsyncSession = Depends(database_session),
+) -> dict:
+    source = await db.scalar(
+        select(GenerationJobModel).where(
+            GenerationJobModel.id == job_id,
+            GenerationJobModel.user_id == user.id,
+            GenerationJobModel.kind == "video",
+            GenerationJobModel.deleted_at.is_(None),
+        )
+    )
+    if source is None:
+        raise HTTPException(404, "生成任务不存在")
+    snapshot = source.request or {}
+    if (
+        source.status != "failed"
+        or needs_provider_reconciliation(source)
+        or source.provider_task_id
+        or (snapshot.get("_providerSubmissionResponse") or {}).get("videoCreateOutcome") != "failed"
+    ):
+        raise HTTPException(409, "原工单不可重新提交")
+    inputs = snapshot.get("_submissionInput")
+    if not isinstance(inputs, dict) or not inputs.get("model"):
+        raise HTTPException(409, "原工单缺少生成参数")
+    try:
+        payload = VideoGenerationCreate.model_validate({**inputs, "request_id": request_id})
+    except ValidationError as exc:
+        raise HTTPException(409, "原工单生成参数已不可用") from exc
+    job = await _enqueue_video_generation(payload, user, db, preserve_selection=True)
+    if not getattr(job, "reused", False):
+        await reserve_video_admission(db, user.id, already_enqueued=True)
+    await db.commit()
+    if not getattr(job, "reused", False):
+        await jobs.dispatch(job, lambda item: generate_video(payload, item))
+    return job.public()
+
+
+async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserModel, db: AsyncSession, *, catalogs: dict | None = None, preserve_selection: bool = False) -> Job:
     from .generation_preferences import apply_media_preference
 
     original_input = payload.model_dump(mode="json", exclude={"request_id"})
@@ -910,7 +952,9 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
         await db.refresh(task)
     if line:
         await db.refresh(line)
-    if payload.use_saved_shot_model:
+    if preserve_selection:
+        await apply_media_preference(db, user.id, "video", payload, preserve_selection=True)
+    elif payload.use_saved_shot_model:
         from .generation_preferences import apply_saved_shot_selection
 
         await apply_saved_shot_selection(db, user.id, payload, line.shot_options or {}, task.storyboard_config or {}, catalogs=catalogs)
@@ -920,7 +964,8 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
     preferred_video = (user.generation_preferences or {}).get("video") or {}
     line_model = (line.shot_options or {}).get("videoModel") if line else None
     if (
-        not payload.use_saved_shot_model
+        not preserve_selection
+        and not payload.use_saved_shot_model
         and task
         and (task.storyboard_config or {}).get("videoModelRevision")
         and line
@@ -1222,12 +1267,13 @@ async def list_active_task_generations(task_id: str, user: CurrentUser, db: Asyn
             "storyboardLineId": row.storyboard_line_id,
             "progress": row.progress,
             "phase": public_phase(row),
+            "error": row.error,
             # 前端刷新后用服务端落库时间恢复等待秒数，避免从 0 重新计时。
             "createdAt": row.created_at.isoformat(),
             "providerSubmittedAt": row.provider_submitted_at.isoformat() if row.provider_submitted_at else None,
         }
         for row in rows
-        if row.status in {"queued", "running"} or needs_provider_reconciliation(row)
+        if row.status in {"queued", "running"} or needs_provider_reconciliation(row) or public_phase(row) == "video_create_failed"
     ]
 
 

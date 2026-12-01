@@ -83,6 +83,12 @@ export const mediaActions = {
     if (idx < 0 || this.lines[idx].shot.status === 'generating') return
     const line = this.lines[idx]
     if (['manual_review', 'auto_reconciling'].includes(line.shot.generationPhase || '')) return
+    const retryJobId =
+      line.shot.generationPhase === 'video_create_failed' &&
+      shotPrompt === undefined &&
+      options === undefined
+        ? line.shot.generationJobId
+        : undefined
     if (shotPrompt !== undefined) line.shotPrompt = shotPrompt
     if (options) line.shotOptions = normalizeShotOptions(options)
     const genOptions = normalizeShotOptions(line.shotOptions ?? DEFAULT_SHOT_OPTIONS)
@@ -123,6 +129,7 @@ export const mediaActions = {
               current.shot.generationJobId = snapshot.id
             }
           },
+          retryJobId,
         )
       const still = this.lines.find((l) => l.id === lineId)
       if (still) {

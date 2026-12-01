@@ -94,6 +94,7 @@ export async function generateShotVideo(
   signal?: AbortSignal,
   onSubmitted?: (submittedAt: string) => void,
   onUpdate?: (snapshot: GenerationJobSnapshot) => void,
+  retryJobId?: string,
 ): Promise<{
   assetId?: string
   coverUrl: string
@@ -124,28 +125,35 @@ export async function generateShotVideo(
           : Array.from(new Set([...automaticImages, ...(options.referenceImageUrls ?? [])]))
   const includeReferences = mode === 'auto' || mode === 'reference'
   const pendingKey =
-    projectTaskId && storyboardLineId ? `video-intent:${projectTaskId}:${storyboardLineId}` : null
+    projectTaskId && storyboardLineId
+      ? `video-intent:${projectTaskId}:${storyboardLineId}${retryJobId ? `:${retryJobId}` : ''}`
+      : null
   const requestId = (pendingKey && localStorage.getItem(pendingKey)) || crypto.randomUUID()
   if (pendingKey) localStorage.setItem(pendingKey, requestId)
-  const job = await request<GenerationJob>('/generations/videos', {
+  const endpoint = retryJobId
+    ? `/generations/videos/${encodeURIComponent(retryJobId)}/retry?request_id=${encodeURIComponent(requestId)}`
+    : '/generations/videos'
+  const job = await request<GenerationJob>(endpoint, {
     method: 'POST',
-    body: JSON.stringify({
-      request_id: requestId,
-      prompt,
-      duration: options.duration,
-      ratio: options.ratio,
-      resolution: options.resolution,
-      model: options.videoModel,
-      image_urls: imageUrls,
-      video_urls: includeReferences ? (options.referenceVideoUrls ?? []) : [],
-      audio_urls: includeReferences ? (options.referenceAudioUrls ?? []) : [],
-      h3_mode: mode,
-      h3_audio_usage: options.h3AudioUsage ?? 'reference',
-      generate_audio: options.generateAudio ?? false,
-      watermark: options.watermark ?? false,
-      project_task_id: projectTaskId,
-      storyboard_line_id: storyboardLineId,
-    }),
+    body: retryJobId
+      ? undefined
+      : JSON.stringify({
+          request_id: requestId,
+          prompt,
+          duration: options.duration,
+          ratio: options.ratio,
+          resolution: options.resolution,
+          model: options.videoModel,
+          image_urls: imageUrls,
+          video_urls: includeReferences ? (options.referenceVideoUrls ?? []) : [],
+          audio_urls: includeReferences ? (options.referenceAudioUrls ?? []) : [],
+          h3_mode: mode,
+          h3_audio_usage: options.h3AudioUsage ?? 'reference',
+          generate_audio: options.generateAudio ?? false,
+          watermark: options.watermark ?? false,
+          project_task_id: projectTaskId,
+          storyboard_line_id: storyboardLineId,
+        }),
   }).catch((error) => {
     if (pendingKey && error instanceof ApiError && error.status === 409)
       localStorage.removeItem(pendingKey)

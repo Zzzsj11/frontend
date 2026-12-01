@@ -449,3 +449,30 @@ async def test_video_submit_recovers_an_ambiguous_response_by_original_key(confi
         assert calls[1].url.params["idempotency_key"] == "one-attempt"
     finally:
         aio._video_traffic.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,status", [("failed", 502), ("paused", 503)])
+async def test_video_creation_outcome_does_not_resubmit(configured, monkeypatch, outcome, status):
+    from app.providers import ProviderRejectedError
+
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(status, headers={"X-Video-Create-Outcome": outcome})
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(aio.httpx, "AsyncClient", lambda **kw: factory(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(jobs, "mark_provider_submitting", AsyncMock())
+    monkeypatch.setattr(jobs, "record_provider_request", AsyncMock())
+    monkeypatch.setattr(jobs, "record_provider_response", AsyncMock())
+    job = Job(id="video-outcome", kind="video", user_id="owner", request={"_providerModelId": "seedance-2.0"})
+    error = ProviderRejectedError if outcome == "failed" else ProviderSubmissionUncertainError
+    token = aio._video_traffic.set(aio.VideoTraffic())
+    try:
+        with pytest.raises(error):
+            await aio.generate(VideoGenerationCreate(model="doubao-seedance-2.0-all-in-one", prompt="cup"), job)
+    finally:
+        aio._video_traffic.reset(token)
+    assert calls == [("POST", "/v1/videos")]

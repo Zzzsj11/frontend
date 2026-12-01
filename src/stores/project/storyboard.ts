@@ -273,9 +273,13 @@ export const storyboardActions = {
         })()
         continue
       }
-      if (job.kind === 'video' && job.phase === 'manual_review') {
+      if (
+        job.kind === 'video' &&
+        (job.phase === 'manual_review' || job.phase === 'video_create_failed')
+      ) {
         line.shot.status = 'failed'
-        line.shot.generationPhase = 'manual_review'
+        line.shot.generationPhase = job.phase
+        line.shot.error = job.error || undefined
         line.shot.generationJobId = job.id
         continue
       }

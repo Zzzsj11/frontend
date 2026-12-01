@@ -123,6 +123,8 @@ async def submit_media(client: httpx.AsyncClient, endpoint: str, payload: dict, 
                     if found is not None:
                         return found
                     raise
+            if response.is_error and response.headers.get("x-video-create-outcome") in {"failed", "paused"}:
+                return response
             safe_rejection = response.headers.get("x-platform-job-created") == "false" and response.headers.get("x-generation-submitted") == "false"
             full = response.status_code == 429 and "Shared generation pool is full" in response.text
             if not (safe_rejection or full):
@@ -289,6 +291,15 @@ async def generate(request: Any, job: Any) -> dict[str, Any]:
             response = await _lookup_submission(client, request_headers, model) if recover_image else None
             if response is None:
                 response = await submit_media(client, endpoint, payload, request_headers, before_send=lambda: jobs.mark_provider_submitting(job))
+            if job.kind == "video" and response.is_error:
+                outcome = response.headers.get("x-video-create-outcome")
+                if outcome == "failed":
+                    await jobs.record_provider_response(job, "submission", {"videoCreateOutcome": "failed"})
+                    raise ProviderRejectedError("平台未能完成视频工单创建，请重新生成")
+                if outcome == "paused":
+                    error = ProviderSubmissionUncertainError("平台已暂停新生成，待人工核查")
+                    error.provider = PROVIDER
+                    raise error
             # Do not resubmit a potentially accepted request on a 5xx or transport failure.
             if response.status_code >= 500:
                 try:

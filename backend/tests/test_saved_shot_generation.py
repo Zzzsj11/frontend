@@ -111,3 +111,27 @@ def test_legacy_task_selection_respects_line_auto_override(client, shots):
     assert result.status_code == 202, result.text
     assert [snapshot(item["id"])["channel"] for item in result.json()["jobs"]] == ["runninghub", None]
     catalog.assert_awaited_once()
+
+
+def test_creation_failure_retry_reuses_original_inputs(client, shots):
+    headers, (first, _), _, _ = shots
+    accepted = client.post(ENDPOINT, headers=headers, json=first)
+    assert accepted.status_code == 202, accepted.text
+    original = accepted.json()["id"]
+    data = snapshot(original)
+    data["_providerSubmissionResponse"] = {"videoCreateOutcome": "failed"}
+    with sqlite3.connect(TEST_DB) as db:
+        db.execute("update generation_jobs set status='failed', phase='failed', request=? where id=?", (json.dumps(data), original))
+    assert client.get(f"/api/generations/{original}", headers=headers).json()["phase"] == "video_create_failed"
+    visible = client.get(f"/api/tasks/{first['project_task_id']}/generations/active", headers=headers).json()
+    assert any(row["id"] == original and row["phase"] == "video_create_failed" for row in visible)
+    set_options(first, {"videoModel": WAN})
+    url = f"{ENDPOINT}/{original}/retry?request_id=retry-{original}"
+    retried = client.post(url, headers=headers)
+    assert retried.status_code == 202, retried.text
+    job_id = retried.json()["id"]
+    assert job_id != original
+    assert snapshot(job_id)["_submissionInput"] == data["_submissionInput"]
+    assert client.post(url, headers=headers).json()["id"] == job_id
+    _, outsider = create_and_login_user(client, "other-" + uuid4().hex[:12])
+    assert client.post(url, headers=outsider).status_code == 404

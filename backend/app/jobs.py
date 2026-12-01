@@ -88,6 +88,14 @@ def video_query_identity():
 
 
 def public_phase(job) -> str:
+    if (
+        job.status == "failed"
+        and job.kind == "video"
+        and not job.provider_task_id
+        and ((job.request or {}).get("_providerSubmissionResponse") or {}).get("videoCreateOutcome") == "failed"
+        and not needs_provider_reconciliation(job)
+    ):
+        return "video_create_failed"
     return "auto_reconciling" if automatic_reconciliation(job) else "manual_review" if needs_provider_reconciliation(job) else job.phase
 
 

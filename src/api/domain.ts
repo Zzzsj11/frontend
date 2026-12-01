@@ -182,6 +182,7 @@ export const fetchActiveGenerations = (taskId: string) =>
       createdAt: string
       providerSubmittedAt?: string | null
       phase?: string
+      error?: string | null
     }>
   >(`/tasks/${taskId}/generations/active`)
 
@@ -644,6 +645,7 @@ export async function generateShotVideo(
   signal?: AbortSignal,
   onSubmitted?: (submittedAt: string) => void,
   onUpdate?: (snapshot: import('../utils/generationPoller').GenerationJobSnapshot) => void,
+  retryJobId?: string,
 ): Promise<{
   assetId?: string
   coverUrl: string
@@ -669,6 +671,7 @@ export async function generateShotVideo(
     signal,
     onSubmitted,
     onUpdate,
+    retryJobId,
   )
 }
 
