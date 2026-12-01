@@ -3,6 +3,11 @@ import type { ImageModelId, VideoModelId } from '../generationModels'
 
 export type GenStatus = 'none' | 'generating' | 'done' | 'failed'
 
+export interface VideoProgress {
+  total: number
+  completed: number
+}
+
 /** 歌曲目录下的处理任务（一个任务 = 一次 MV 制作会话） */
 export interface SongTask {
   id: string
@@ -12,6 +17,7 @@ export interface SongTask {
   /** 任务状态：parsed/outlining/outline_failed/generating/ready/partial/failed */
   status?: string
   storyboardType?: string
+  videoProgress?: VideoProgress
 }
 
 /** 歌曲项目（侧边栏一个目录处理一首歌曲） */
@@ -450,8 +456,9 @@ export interface SynthesisState {
 }
 
 export interface MaterialExport {
-  kind?: 'materials' | 'video'
+  kind?: 'materials' | 'video' | 'project_materials'
   metadata?: {
+    downloadFilename?: string
     width?: number
     height?: number
     duration?: number

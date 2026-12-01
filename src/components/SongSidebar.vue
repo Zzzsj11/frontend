@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useProjectStore } from '../stores/project'
 import type { SongProject, SongTask } from '../types'
 import { taskStatusAlert, taskStatusLabel } from '../taskStatus'
 import AppIcon from './AppIcon.vue'
+import ProjectMaterialActions from './ProjectMaterialActions.vue'
+import { videoProgress } from '../utils/videoProgress'
+import { fetchSongProjects } from '../api/domain'
+import { currentSession } from '../api/client'
 import { reportApiError } from '../errorBus'
 import { confirmDialog } from '../composables/useConfirmDialog'
 
@@ -189,9 +193,48 @@ const startStoryboard = async (songId: string, type: 'ass' | 'general' | 'genera
   else store.openRandomGeneralStoryboard()
 }
 
+watch(
+  () => [store.activeTaskId, store.songSwitching, videoProgress(store.lines)] as const,
+  ([taskId, switching, progress]) => {
+    if (!taskId || switching || !store.taskScripts[taskId]) return
+    const song = store.songProjects.find((entry) => entry.id === store.activeSongId)
+    const task = song?.tasks.find((entry) => entry.id === taskId)
+    if (task) task.videoProgress = progress
+  },
+  { flush: 'post' },
+)
+
+let timer: ReturnType<typeof setInterval>
+let refreshing = false
+async function refreshVideoProgress() {
+  if (document.hidden || refreshing || store.songProjectsLoading || !store.songProjects.length)
+    return
+  const session = currentSession()
+  refreshing = true
+  try {
+    const projects = await fetchSongProjects(true)
+    if (session.aborted) return
+    const progress = new Map(
+      projects.flatMap((song) => song.tasks.map((task) => [task.id, task.videoProgress] as const)),
+    )
+    for (const song of store.songProjects) {
+      for (const task of song.tasks) {
+        if (task.id !== store.activeTaskId && progress.has(task.id))
+          task.videoProgress = progress.get(task.id)
+      }
+    }
+  } catch {
+    // 保留上一次进度，下轮刷新继续更新。
+  } finally {
+    refreshing = false
+  }
+}
+
 onMounted(() => {
   store.loadSongProjects()
+  timer = setInterval(refreshVideoProgress, 30000)
 })
+onBeforeUnmount(() => clearInterval(timer))
 </script>
 
 <template>
@@ -306,6 +349,7 @@ onMounted(() => {
                 <AppIcon name="trash" :size="12" />
               </button>
             </span>
+            <ProjectMaterialActions :project-id="song.id" :project-name="song.name" />
           </template>
         </div>
 
@@ -343,6 +387,22 @@ onMounted(() => {
               >
                 <span class="task-dot" />
                 <span class="task-title" :title="task.title">{{ task.title }}</span>
+                <span
+                  v-if="task.videoProgress"
+                  class="task-video-progress"
+                  :class="{
+                    completed:
+                      task.videoProgress.total > 0 &&
+                      task.videoProgress.completed === task.videoProgress.total,
+                  }"
+                >
+                  {{
+                    task.videoProgress.total > 0 &&
+                    task.videoProgress.completed === task.videoProgress.total
+                      ? '已完成'
+                      : `未完成：${task.videoProgress.completed}/${task.videoProgress.total}`
+                  }}
+                </span>
                 <span
                   v-if="taskStatusLabel(task.status)"
                   class="task-status"
@@ -459,6 +519,7 @@ onMounted(() => {
   height: 12px;
 }
 .song-list {
+  container-type: inline-size;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -473,7 +534,8 @@ onMounted(() => {
   flex-direction: column;
 }
 .song-folder {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   color: var(--text-secondary);
   border-radius: var(--radius-sm);
@@ -496,6 +558,17 @@ onMounted(() => {
   cursor: pointer;
   text-align: left;
   font-family: inherit;
+}
+.song-folder > .project-material-actions {
+  grid-column: 2;
+  grid-row: 1;
+}
+.song-folder > .row-actions {
+  grid-column: 3;
+  grid-row: 1;
+}
+.song-folder > .rename-input {
+  grid-column: 1 / -1;
 }
 .song-folder:hover {
   background: var(--palette-rgba-0-0-0-0-045);
@@ -598,7 +671,8 @@ onMounted(() => {
   color: var(--text-secondary);
   white-space: nowrap;
 }
-.task-status {
+.task-status,
+.task-video-progress {
   flex-shrink: 0;
   padding: 1px 6px;
   border-radius: var(--radius-xs);
@@ -606,6 +680,10 @@ onMounted(() => {
   color: var(--info);
   font-size: 10px;
   white-space: nowrap;
+}
+.task-video-progress.completed {
+  background: var(--success-light);
+  color: var(--success);
 }
 .task-status.alert {
   background: var(--danger-light);
@@ -754,5 +832,37 @@ onMounted(() => {
   outline: 2px dashed var(--primary);
   outline-offset: -2px;
   background: var(--palette-rgba-255-90-44-0-06);
+}
+
+@container (max-width: 310px) {
+  .song-folder {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .song-folder > .row-actions {
+    grid-column: 2;
+  }
+  .song-folder > .project-material-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-end;
+    padding-inline: 8px;
+  }
+  .task-main {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: 3px;
+  }
+  .task-title {
+    grid-column: 2 / -1;
+  }
+  .task-status,
+  .task-video-progress {
+    grid-row: 2;
+  }
+  .task-title + .task-status,
+  .task-video-progress {
+    grid-column: 2;
+    justify-self: start;
+  }
 }
 </style>

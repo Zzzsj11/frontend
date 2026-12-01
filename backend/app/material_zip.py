@@ -92,7 +92,7 @@ async def _run_helper(bucket, object_key: str, upload_id: str, sources: list[dic
             await process.wait()
 
 
-async def _stream_legacy(bucket, object_key: str, upload_id: str, items: list[dict], markdown: str, limit: int, progress: Progress):
+async def _stream_legacy(bucket, object_key: str, upload_id: str, items: list[dict], markdown: str | None, limit: int, progress: Progress):
     sink = MultipartBuffer(limit)
     parts = []
     processed_bytes = 0
@@ -117,18 +117,19 @@ async def _stream_legacy(bucket, object_key: str, upload_id: str, items: list[di
                     with archive.open(item["arcname"], "w", force_zip64=True) as member:
                         async for chunk in response.aiter_bytes(1024**2):
                             size += len(chunk)
-                            if size > SOURCE_LIMIT:
+                            if size > (SOURCE_LIMIT if markdown is not None else limit):
                                 raise ValueError("远程文件超过允许大小")
                             member.write(chunk)
                             await drain()
                 processed_bytes += size
                 await progress(index, processed_bytes)
-            archive.writestr("prompts.md", markdown, compress_type=zipfile.ZIP_DEFLATED)
+            if markdown is not None:
+                archive.writestr("prompts.md", markdown, compress_type=zipfile.ZIP_DEFLATED)
     await drain(final=True)
     return parts, sink.size, processed_bytes
 
 
-async def stream_material_zip(key: str, items: list[dict], markdown: str, progress: Progress, finishing: Progress) -> tuple[str, int]:
+async def stream_material_zip(key: str, items: list[dict], markdown: str | None, progress: Progress, finishing: Progress) -> tuple[str, int]:
     bucket = OssStorage().bucket
     object_key = f"{settings.oss_prefix}/{key}"
     limit = min(settings.export_temp_limit_mb * 1024**2, 10000 * PART_BYTES)
@@ -138,7 +139,7 @@ async def stream_material_zip(key: str, items: list[dict], markdown: str, progre
     try:
         upload_id = (await asyncio.shield(initialization)).upload_id
         sources = [{"URL": internal_read_url(item["url"]), "Name": item["arcname"]} for item in items]
-        if all(source["URL"] for source in sources) and os.access(HELPER, os.X_OK):
+        if markdown is not None and all(source["URL"] for source in sources) and os.access(HELPER, os.X_OK):
             parts, size, processed_bytes = await _run_helper(bucket, object_key, upload_id, sources, markdown, limit, progress)
         else:
             parts, size, processed_bytes = await _stream_legacy(bucket, object_key, upload_id, items, markdown, limit, progress)

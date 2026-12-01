@@ -34,7 +34,7 @@ from .generation_timing import generation_elapsed_seconds
 from .image_download import sign_attachment_url
 from .image_model_policy import validate_image_selection
 from .jobs import Job, JobExpiredError, jobs
-from .material_filename import material_filename
+from .material_filename import material_filename, zip_filename
 from .material_zip import stream_material_zip
 from .media_constraints import normalize_video_duration
 from .models import (
@@ -496,6 +496,28 @@ def project_audio_json(item: ProjectAudioAssetModel | None) -> dict | None:
     }
 
 
+async def video_progress_by_task(db: AsyncSession, task_ids: list[str]) -> dict[str, dict]:
+    if not task_ids:
+        return {}
+    line = StoryboardLineModel
+    asset = ShotAssetModel
+    has_video = (
+        select(asset.id)
+        .where(
+            asset.storyboard_line_id == line.id,
+            asset.deleted_at.is_(None),
+            asset.video_url != "",
+        )
+        .exists()
+    )
+    rows = await db.execute(
+        select(line.project_task_id, func.count(), func.sum(case((has_video, 1), else_=0)))
+        .where(line.project_task_id.in_(task_ids), line.deleted_at.is_(None))
+        .group_by(line.project_task_id)
+    )
+    return {task_id: {"total": total, "completed": completed} for task_id, total, completed in rows}
+
+
 @router.get("/projects")
 async def list_projects(user: CurrentUser, db: AsyncSession = Db, limit: int = 100, offset: int = 0) -> list[dict]:
     projects = list(
@@ -534,6 +556,7 @@ async def list_projects(user: CurrentUser, db: AsyncSession = Db, limit: int = 1
         .scalars()
         .all()
     )
+    progress = await video_progress_by_task(db, [task.id for task in tasks])
     by_project: dict[str, list[dict]] = {}
     for task in tasks:
         by_project.setdefault(task.project_id, []).append(
@@ -542,6 +565,7 @@ async def list_projects(user: CurrentUser, db: AsyncSession = Db, limit: int = 1
                 "projectId": task.project_id,
                 "title": task.title,
                 "storyboardType": task.storyboard_type,
+                "videoProgress": progress.get(task.id, {"total": 0, "completed": 0}),
                 "status": task.status,
                 "updatedAt": task.updated_at.isoformat(),
             }
@@ -969,7 +993,10 @@ async def get_task(task_id: str, user: CurrentUser, db: AsyncSession = Db, histo
             model.deleted_at.is_(None),
         ]
         if not history:
-            count_rows = (await db.execute(select(model.storyboard_line_id, func.count(model.id)).where(*conditions).group_by(model.storyboard_line_id))).all()
+            count = func.count(model.id)
+            if model is ShotAssetModel:
+                count = count.filter(model.video_url != "")
+            count_rows = (await db.execute(select(model.storyboard_line_id, count).where(*conditions).group_by(model.storyboard_line_id))).all()
             asset_counts[kind] = {line_id: int(count) for line_id, count in count_rows}
             conditions.append(model.is_current.is_(True))
         return list((await db.execute(select(model).where(*conditions).order_by(model.created_at))).scalars().all())
@@ -3071,6 +3098,8 @@ async def _run_material_export(export_id: str, job: Job) -> dict:
             # 每镜只导出当前选中版（is_current）；无当前版的行回退到最新一版（asset_values 按创建时间升序，后者覆盖前者）
             current_by_line: dict[str, dict] = {}
             for asset in asset_values:
+                if not asset["video_url"]:
+                    continue
                 existing = current_by_line.get(asset["line_id"])
                 if not existing or asset["is_current"] or not existing["is_current"]:
                     current_by_line[asset["line_id"]] = asset
@@ -3288,11 +3317,180 @@ async def _run_material_export(export_id: str, job: Job) -> dict:
         export_progress_locks.pop(export_id, None)
 
 
+async def check_material_export_queue(db: AsyncSession, user_id: str) -> None:
+    waiting = (
+        select(func.count())
+        .select_from(MaterialExportModel)
+        .where(
+            MaterialExportModel.user_id == user_id,
+            MaterialExportModel.export_kind.in_(("materials", "project_materials")),
+            MaterialExportModel.deleted_at.is_(None),
+            MaterialExportModel.status == "queued",
+        )
+    )
+    if settings.job_execution_mode == "worker":
+        # The claim commits before the worker builds the manifest and publishes export progress.
+        waiting = waiting.join(GenerationJobModel, GenerationJobModel.id == MaterialExportModel.generation_job_id).where(
+            GenerationJobModel.status == "queued", GenerationJobModel.deleted_at.is_(None)
+        )
+    if await db.scalar(waiting) >= settings.export_per_user_queue_limit:
+        raise HTTPException(429, f"每个用户最多有 {settings.export_per_user_queue_limit} 个素材导出等待执行")
+
+
+async def project_export_inputs(db: AsyncSession, user_id: str, project_id: str):
+    project = await owned_project(db, user_id, project_id)
+    tasks = list(
+        await db.scalars(
+            select(ProjectTaskModel)
+            .where(ProjectTaskModel.project_id == project_id, ProjectTaskModel.deleted_at.is_(None))
+            .order_by(ProjectTaskModel.sort_order, ProjectTaskModel.created_at, ProjectTaskModel.id)
+        )
+    )
+    if not tasks:
+        raise HTTPException(409, "主项目暂无子项目")
+    progress = await video_progress_by_task(db, [task.id for task in tasks])
+    missing = []
+    for task in tasks:
+        counts = progress.get(task.id)
+        if not counts:
+            missing.append(f"子项目「{task.title}」暂无视频任务，请完成后再进行导出")
+        elif counts["completed"] < counts["total"]:
+            count = counts["total"] - counts["completed"]
+            missing.append(f"子项目「{task.title}」还有{count}个子任务没有完成，请完成后再进行导出")
+    if missing:
+        raise HTTPException(409, "\n".join(missing))
+    return project, tasks
+
+
+@router.get("/projects/{project_id}/material-exports/plan")
+async def plan_project_material_exports(project_id: str, user: CurrentUser, db: AsyncSession = Db) -> dict:
+    _, tasks = await project_export_inputs(db, user.id, project_id)
+    return {"taskIds": [task.id for task in tasks]}
+
+
+def project_zip_members(archives: list[tuple[str, str]]) -> list[dict]:
+    members = []
+    used = set()
+    for name, url in archives:
+        candidate = name
+        suffix = 2
+        while candidate.casefold() in used:
+            tail = f" ({suffix})"
+            candidate = name[:-4].encode()[: 240 - len(tail)].decode("utf-8", "ignore") + tail + ".zip"
+            suffix += 1
+        used.add(candidate.casefold())
+        members.append({"arcname": candidate, "url": url})
+    return members
+
+
+@router.post("/projects/{project_id}/material-exports/bundle", status_code=202)
+async def create_project_material_bundle(project_id: str, user: CurrentUser, db: AsyncSession = Db) -> dict:
+    await db.scalar(select(UserModel).where(UserModel.id == user.id).with_for_update())
+    project, tasks = await project_export_inputs(db, user.id, project_id)
+    exports = MaterialExportModel
+    rows = await db.scalars(
+        select(exports)
+        .where(exports.user_id == user.id, exports.deleted_at.is_(None), exports.export_kind == "materials", exports.project_task_id.in_([task.id for task in tasks]))
+        .order_by(exports.created_at, exports.id)
+    )
+    latest = {row.project_task_id: row for row in rows}
+    ids, inputs = [], []
+    for task in tasks:
+        row = latest.get(task.id)
+        if not row or row.status != "ready" or not row.archive_url:
+            raise HTTPException(409, f"子项目「{task.title}」的素材包尚未就绪，请先导出全部")
+        if not is_user_owned_tos_url(row.archive_url, user.id):
+            raise HTTPException(422, f"无法识别子项目「{task.title}」的素材包存储地址")
+        original = (row.result_metadata or {}).get("downloadFilename")
+        inputs.append((zip_filename([], {}, original[:-4]) if original and original.endswith(".zip") else await material_filename(db, task, user.id), row.archive_url))
+        ids.append(row.id)
+
+    filename = zip_filename([], {}, project.name)
+    prior = await db.scalars(
+        select(exports)
+        .join(GenerationJobModel, GenerationJobModel.id == exports.generation_job_id)
+        .where(exports.user_id == user.id, exports.deleted_at.is_(None), exports.export_kind == "project_materials", GenerationJobModel.project_id == project_id)
+        .order_by(exports.created_at.desc(), exports.id)
+    )
+    for row in prior:
+        if row.input_snapshot.get("exportIds") == ids and row.result_metadata.get("downloadFilename") == filename and row.status in {"queued", "running", "ready"}:
+            return material_export_public(row)
+        if row.status in {"queued", "running"}:
+            raise HTTPException(409, "该主项目正在打包，请稍后重试")
+        row.deleted_at = utcnow()
+
+    await check_material_export_queue(db, user.id)
+    entry = exports(
+        id=uid("export"),
+        user_id=user.id,
+        project_task_id=tasks[0].id,
+        export_kind="project_materials",
+        input_snapshot={"exportIds": ids, "taskIds": sorted(latest), "members": project_zip_members(inputs)},
+        result_metadata={"downloadFilename": filename},
+    )
+    db.add(entry)
+    await db.flush()
+    export_id = entry.id
+    job = await jobs.enqueue(db, "export", {"export_id": export_id, "project_bundle": True}, user_id=user.id, project_id=project_id, project_task_id=tasks[0].id)
+    entry.generation_job_id = job.id
+    await db.commit()
+    await jobs.dispatch(job, lambda item: run_project_material_bundle(export_id, item))
+    await db.refresh(entry)
+    return material_export_public(entry)
+
+
+async def run_project_material_bundle(export_id: str, job: Job) -> dict:
+    try:
+        async with export_slots:
+            async with session_factory() as session:
+                entry = await session.get(MaterialExportModel, export_id)
+                if not entry or entry.deleted_at or entry.user_id != job.user_id:
+                    raise RuntimeError("主项目素材包不存在")
+                if entry.status == "ready":
+                    return {"exportId": export_id, "archiveUrl": entry.archive_url, "archiveSize": entry.archive_size}
+                members = entry.input_snapshot["members"]
+
+            async def progress(count: int, size: int) -> None:
+                await _set_export_progress(export_id, job, 5 + 80 * count // len(members), "正在打包子项目素材", processed_assets=count, processed_bytes=size)
+
+            async def finishing(size: int, _: int) -> None:
+                await _set_export_progress(export_id, job, 95, "正在保存主项目素材包", archive_size=size)
+
+            await _set_export_progress(export_id, job, 5, "正在打包子项目素材", total_assets=len(members))
+            archive_url, archive_size = await stream_material_zip(
+                safe_key(f"users/{job.user_id}/exports/projects/{job.project_id}", f"{export_id}.zip"),
+                members,
+                None,
+                progress,
+                finishing,
+            )
+            async with session_factory() as session:
+                entry = await locked_export(session, job, export_id)
+                if not entry or entry.deleted_at or entry.status not in {"queued", "running"}:
+                    raise RuntimeError("导出任务已结束")
+                entry.status, entry.stage, entry.progress = "ready", "导出完成", 100
+                entry.archive_url, entry.archive_size, entry.finished_at = archive_url, archive_size, utcnow()
+                await session.commit()
+            return {"exportId": export_id, "archiveUrl": archive_url, "archiveSize": archive_size}
+    except Exception as exc:
+        async with session_factory() as session:
+            entry = await locked_export(session, job, export_id)
+            if entry and not entry.deleted_at and entry.status in {"queued", "running"}:
+                entry.status, entry.stage, entry.error = "failed", "打包失败", str(exc)
+                entry.finished_at = utcnow()
+                await session.commit()
+        raise
+    finally:
+        export_progress_locks.pop(export_id, None)
+
+
 @router.post("/tasks/{task_id}/material-exports", status_code=202)
-async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSession = Db) -> dict:
+async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSession = Db, project_batch: bool = False) -> dict:
     # 用户级锁同时保护跨任务导出配额和同任务去重。
     await db.scalar(select(UserModel).where(UserModel.id == user.id).with_for_update())
     task = await owned_task(db, user.id, task_id)
+    if project_batch:
+        await project_export_inputs(db, user.id, task.project_id)
     active_for_task = (
         (
             await db.execute(
@@ -3310,23 +3508,7 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
     )
     if active_for_task:
         return material_export_public(active_for_task)
-    waiting = (
-        select(func.count())
-        .select_from(MaterialExportModel)
-        .where(
-            MaterialExportModel.user_id == user.id,
-            MaterialExportModel.export_kind == "materials",
-            MaterialExportModel.deleted_at.is_(None),
-            MaterialExportModel.status == "queued",
-        )
-    )
-    if settings.job_execution_mode == "worker":
-        # The claim commits before the worker builds the manifest and publishes export progress.
-        waiting = waiting.join(GenerationJobModel, GenerationJobModel.id == MaterialExportModel.generation_job_id).where(
-            GenerationJobModel.status == "queued", GenerationJobModel.deleted_at.is_(None)
-        )
-    if await db.scalar(waiting) >= settings.export_per_user_queue_limit:
-        raise HTTPException(429, f"每个用户最多有 {settings.export_per_user_queue_limit} 个素材导出等待执行")
+    await check_material_export_queue(db, user.id)
     # 清理同任务的历史已完成/已失败导出（每个子项目只保留最新一次）
     now = utcnow()
     await db.execute(
@@ -3365,7 +3547,12 @@ async def list_material_exports(task_id: str, user: CurrentUser, db: AsyncSessio
         (
             await db.execute(
                 select(MaterialExportModel)
-                .where(MaterialExportModel.user_id == user.id, MaterialExportModel.project_task_id == task_id, MaterialExportModel.deleted_at.is_(None))
+                .where(
+                    MaterialExportModel.user_id == user.id,
+                    MaterialExportModel.project_task_id == task_id,
+                    MaterialExportModel.deleted_at.is_(None),
+                    MaterialExportModel.export_kind != "project_materials",
+                )
                 .order_by(MaterialExportModel.created_at.desc())
             )
         )
@@ -3386,12 +3573,19 @@ async def get_material_export(export_id: str, user: CurrentUser, db: AsyncSessio
 @router.get("/material-exports/{export_id}/download")
 async def material_download(export_id: str, user: CurrentUser, db: AsyncSession = Db) -> dict:
     export = await db.get(MaterialExportModel, export_id)
-    if not export or export.user_id != user.id or export.deleted_at is not None or export.export_kind != "materials":
+    if not export or export.user_id != user.id or export.deleted_at is not None or export.export_kind not in {"materials", "project_materials"}:
         raise HTTPException(404, "素材导出不存在")
     if export.status != "ready" or not export.archive_url:
         raise HTTPException(409, "素材包尚未就绪")
     if not is_user_owned_tos_url(export.archive_url, user.id):
         raise HTTPException(422, "无法识别素材包存储地址")
+    if export.export_kind == "project_materials":
+        job = await db.get(GenerationJobModel, export.generation_job_id)
+        if not job or not job.project_id:
+            raise HTTPException(404, "主项目素材包不存在")
+        _, tasks = await project_export_inputs(db, user.id, job.project_id)
+        if export.input_snapshot.get("taskIds") != sorted(task.id for task in tasks):
+            raise HTTPException(409, "主项目的子项目已变化，请重新点击下载全部")
     filename = (export.result_metadata or {}).get("downloadFilename")
     if not filename:
         task = await owned_task(db, user.id, export.project_task_id)

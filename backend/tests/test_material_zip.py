@@ -69,3 +69,32 @@ async def test_oss_material_archive_streams_ordered_parts_or_aborts(monkeypatch,
             assert bundle.testzip() is None
         progress.assert_awaited_once_with(1, len(video))
         finishing.assert_awaited_once_with(size, len(video))
+
+
+@pytest.mark.asyncio
+async def test_project_zip_preserves_nested_archives_and_deduplicates_names(monkeypatch):
+    from app.domain import project_zip_members
+
+    bucket = Bucket()
+    monkeypatch.setattr(material_zip, "OssStorage", lambda: SimpleNamespace(bucket=bucket))
+    monkeypatch.setattr(material_zip, "PART_BYTES", 128)
+    source = io.BytesIO()
+    with zipfile.ZipFile(source, "w") as child:
+        child.writestr("videos/01.mp4", b"video")
+        child.writestr("prompts.md", b"# Prompt")
+    child_zip = source.getvalue()
+
+    @asynccontextmanager
+    async def open_source(url, client):
+        async def chunks(_chunk_size):
+            yield child_zip
+
+        yield SimpleNamespace(aiter_bytes=chunks)
+
+    monkeypatch.setattr(material_zip, "stream_public_download", open_source)
+    members = project_zip_members([("人物.zip", "https://legacy.example/one.zip"), ("人物.zip", "https://legacy.example/two.zip")])
+    await material_zip.stream_material_zip("users/test/exports/project.zip", members, None, AsyncMock(), AsyncMock())
+    with zipfile.ZipFile(io.BytesIO(b"".join(bucket.parts))) as bundle:
+        assert bundle.namelist() == ["人物.zip", "人物 (2).zip"]
+        assert all(bundle.read(name) == child_zip for name in bundle.namelist())
+        assert bundle.testzip() is None

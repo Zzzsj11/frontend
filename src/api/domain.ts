@@ -33,13 +33,16 @@ import { DEFAULT_IMAGE_MODEL, DEFAULT_VIDEO_MODEL } from '../generationModels'
  */
 
 /** GET /api/songs — 歌曲项目列表（侧边栏目录，一个目录处理一首歌曲） */
-export async function fetchSongProjects(): Promise<SongProject[]> {
+export async function fetchSongProjects(polling = false): Promise<SongProject[]> {
   const projects: SongProject[] = []
   const seen = new Set<string>()
   let offset = 0
   for (;;) {
     const path = offset ? `/projects?offset=${offset}` : '/projects'
-    const page = await apiRequest<SongProject[]>(path)
+    const page = await apiRequest<SongProject[]>(
+      path,
+      polling ? { headers: { 'X-Polling': '1' } } : {},
+    )
     const before = projects.length
     for (const project of page) {
       if (!seen.has(project.id)) {
@@ -373,12 +376,36 @@ export const exportVideo = (taskId: string) =>
   apiRequest<MaterialExport>(`/tasks/${taskId}/video-exports`, { method: 'POST' })
 export const exportMaterials = (taskId: string) =>
   apiRequest<MaterialExport>(`/tasks/${taskId}/material-exports`, { method: 'POST' })
+export const planProjectMaterialExports = (projectId: string, signal: AbortSignal) =>
+  apiRequest<{ taskIds: string[] }>(
+    `/projects/${projectId}/material-exports/plan`,
+    { signal },
+    true,
+    [409],
+  )
+export const exportProjectChildMaterials = (taskId: string, signal: AbortSignal) =>
+  apiRequest<MaterialExport>(
+    `/tasks/${taskId}/material-exports?project_batch=true`,
+    { method: 'POST', signal },
+    true,
+    [409, 429],
+  )
+export const bundleProjectMaterials = (projectId: string, signal: AbortSignal) =>
+  apiRequest<MaterialExport>(
+    `/projects/${projectId}/material-exports/bundle`,
+    { method: 'POST', signal },
+    true,
+    [409, 429],
+  )
 export const materialDownload = (exportId: string) =>
   apiRequest<{ url: string }>(`/material-exports/${encodeURIComponent(exportId)}/download`)
 export const fetchMaterialExports = (taskId: string) =>
   apiRequest<MaterialExport[]>(`/tasks/${taskId}/material-exports`)
-export const fetchMaterialExport = (exportId: string) =>
-  apiRequest<MaterialExport>(`/material-exports/${exportId}`)
+export const fetchMaterialExport = (exportId: string, signal?: AbortSignal) =>
+  apiRequest<MaterialExport>(`/material-exports/${exportId}`, {
+    signal,
+    headers: { 'X-Polling': '1' },
+  })
 /** GET /api/tasks/{id}/storyboard-outline/events — 大纲生成进度 SSE 流，终态（status 离开 outlining）后服务端关闭 */
 export async function streamStoryboardOutline(
   taskId: string,

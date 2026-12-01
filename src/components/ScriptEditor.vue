@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { videoProgress } from '../utils/videoProgress'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { DEFAULT_SHOT_OPTIONS, useProjectStore } from '../stores/project'
 import TaskVideoModelPicker from './TaskVideoModelPicker.vue'
@@ -272,9 +273,7 @@ const confirmBatchGenerate = async () => {
             <span class="generation-progress-fill" :style="{ width: `${storyboardPercent}%` }" />
           </span>
           分镜已就绪 {{ store.storyboardProgress.completed }}/{{ store.storyboardProgress.total }} ·
-          视频已完成 {{ store.lines.filter((line) => line.shot.assets.length > 0).length }}/{{
-            store.storyboardProgress.total
-          }}
+          视频已完成 {{ videoProgress(store.lines).completed }}/{{ store.lines.length }}
           <template v-if="store.storyboardProgress.failed">
             <button class="retry-all" title="跳转到下一条失败分镜" @click="focusNextFailedLine">
               {{ store.storyboardProgress.failed }} 条失败

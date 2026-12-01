@@ -16,7 +16,7 @@ from sqlalchemy import Integer, func, or_, select, update
 from .chat import chat_manager
 from .config import settings, validate_runtime_security
 from .database import close_database, init_database, session_factory
-from .domain import _refresh_storyboard_status_for_task, _run_material_export, run_storyboard_job
+from .domain import _refresh_storyboard_status_for_task, _run_material_export, run_project_material_bundle, run_storyboard_job
 from .jobs import Job, durable_pool_available, jobs
 from .models import GenerationJobModel, ProjectTaskModel, WorkerInstanceModel, utcnow
 from .providers import ProviderError, check_existing_image, generate_image, generate_video, resume_generation, validate_media_job_source
@@ -364,7 +364,8 @@ def _runner(job: Job):
         return lambda item: run_video_export(str(request.get("export_id") or ""), item)
     if job.kind == "export":
         export_id = str(request.get("export_id") or "")
-        return lambda item: _run_material_export(export_id, item)
+        runner = run_project_material_bundle if request.get("project_bundle") else _run_material_export
+        return lambda item: runner(export_id, item)
     if job.kind == "chat":
         session_id = str(request.get("session_id") or "")
         return lambda item: chat_manager.run_persisted(session_id, item)
