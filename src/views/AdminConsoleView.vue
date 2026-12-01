@@ -835,6 +835,10 @@ onMounted(() => {
               @keyup.enter="searchJobs"
             />
             <button class="refresh" @click="searchJobs">查询</button>
+            <AdminJobRelease
+              v-if="['auto_reconciling', 'manual_review'].includes(jobFilters.status)"
+              @released="load"
+            />
           </div>
           <div v-if="tab === 'requests'" class="filters">
             <BaseSelect v-model="reqFilters.runId" @change="searchPaged">
@@ -955,8 +959,11 @@ onMounted(() => {
                   </td>
                   <td v-if="tab === 'jobs'">
                     <AdminJobRelease
-                      v-if="row.phase === 'manual_review' && row.id"
+                      v-if="
+                        ['manual_review', 'auto_reconciling'].includes(String(row.phase)) && row.id
+                      "
                       :job-id="row.id"
+                      :has-platform-task="Boolean(row.providerTaskId)"
                       @released="load"
                     />
                     <button

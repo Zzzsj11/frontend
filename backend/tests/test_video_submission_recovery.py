@@ -211,3 +211,34 @@ def test_platform_review_blocks_new_intent_and_preserves_original_batches(client
     assert dispatch.await_count == quota.await_count == 1
     with sqlite3.connect(TEST_DB) as db:
         assert db.execute("SELECT agent_run_id,test_run_id FROM token_usage_records WHERE generation_job_id=?", (jid,)).fetchall() == [("review-agent", "review-suite")]
+
+
+def test_admin_bulk_release_keeps_platform_orders_locked_until_explicit_override(client, video_submission, monkeypatch):
+    from app import all_in_one
+
+    body, dispatch, quota, _ = video_submission
+    jid = client.post("/api/generations/videos", json=body).json()["id"]
+    with sqlite3.connect(TEST_DB) as db:
+        db.execute("UPDATE generation_jobs SET status='failed',phase='auto_reconciling' WHERE id=?", (jid,))
+    username = client.get("/api/auth/me").json()["username"]
+    bulk_url = "/api/admin/jobs/release-user-video-reviews"
+    payload = {"username": username, "reason": "按原幂等键核查未找到平台工单", "confirmed_not_accepted": True}
+    assert client.post(bulk_url, json={**payload, "username": "different-customer"}).json()["released"] == 0
+    assert client.post(bulk_url, json=payload).json()["released"] == 1
+    assert client.get(f"/api/generations/{jid}").json()["retryAllowed"]
+    with sqlite3.connect(TEST_DB) as db:
+        db.execute("UPDATE generation_jobs SET provider='all-in-one',provider_task_id='platform-review',phase='auto_reconciling' WHERE id=?", (jid,))
+    assert client.post(bulk_url, json=payload).json()["released"] == 0
+
+    platform = {"id": "platform-review", "kind": "video", "status": "FAILED", "requires_reconciliation": True, "provider_task_id": "supplier-running"}
+    monkeypatch.setattr(all_in_one, "query_task", AsyncMock(return_value=platform))
+    override = f"/api/admin/jobs/{jid}/allow-retry-with-uncertain-supplier"
+    decision = {"reason": "管理员确认可重提，原费用继续核查", "acknowledge_possible_duplicate": True}
+    assert client.post(override, json={**decision, "acknowledge_possible_duplicate": False}).status_code == 422
+    assert client.post(override, json=decision).status_code == 409
+    platform["provider_task_id"] = None
+    accepted = client.post(override, json=decision)
+    assert accepted.status_code == 200, accepted.text
+    assert client.get(f"/api/generations/{jid}").json()["retryAllowed"]
+    assert client.get(f"/api/tasks/{body['project_task_id']}/generations/active").json() == []
+    assert dispatch.await_count == quota.await_count == 1

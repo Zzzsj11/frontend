@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .agent_attribution import current_agent_attribution, current_test_run_id, require_generation_attribution
 from .auth import CurrentUser
 from .config import settings
-from .database import database_session
+from .database import database_session, session_factory
 from .general_outline_comparison import compare_general_outlines
 from .generation_constraints import GENERAL_STORYBOARD_MAX_SHOTS
 from .generation_timing import generation_elapsed_seconds
@@ -523,6 +523,57 @@ class ReleaseReviewIn(BaseModel):
     confirmed_not_accepted: bool
 
 
+class ReleaseUserVideoReviewsIn(ReleaseReviewIn):
+    username: str = Field(min_length=1, max_length=120)
+
+
+@router.post("/jobs/release-user-video-reviews")
+async def release_user_video_reviews(payload: ReleaseUserVideoReviewsIn, request: Request, user: CurrentUser, db: AsyncSession = Db):
+    require_admin(user)
+    if not payload.confirmed_not_accepted or len(payload.reason.strip()) < 5 or not payload.username.strip():
+        raise HTTPException(422, "请填写用户名、核查依据并确认平台未受理")
+    job = GenerationJobModel
+    line = StoryboardLineModel
+    has_video = select(ShotAssetModel.id).where(ShotAssetModel.storyboard_line_id == line.id, ShotAssetModel.deleted_at.is_(None), ShotAssetModel.video_url != "").exists()
+    candidates = list(
+        await db.scalars(
+            select(job.id)
+            .join(UserModel, UserModel.id == job.user_id)
+            .join(line, line.id == job.storyboard_line_id)
+            .join(ProjectTaskModel, ProjectTaskModel.id == line.project_task_id)
+            .join(ProjectModel, ProjectModel.id == ProjectTaskModel.project_id)
+            .where(
+                UserModel.username == payload.username.strip(),
+                UserModel.deleted_at.is_(None),
+                ProjectModel.user_id == UserModel.id,
+                ProjectModel.deleted_at.is_(None),
+                ProjectTaskModel.deleted_at.is_(None),
+                line.deleted_at.is_(None),
+                ~has_video,
+                job.kind == "video",
+                job.status == "failed",
+                job.deleted_at.is_(None),
+                job.phase.in_(("manual_review", "auto_reconciling")),
+                or_(job.provider_task_id.is_(None), job.provider_task_id == ""),
+                job.worker_id.is_(None),
+            )
+            .order_by(job.created_at, job.id)
+        )
+    )
+    released, skipped = 0, 0
+    for job_id in candidates:
+        try:
+            async with session_factory() as write_db:
+                await release_job_review(job_id, payload, request, user, write_db)
+        except HTTPException as exc:
+            if exc.status_code not in {404, 409}:
+                raise
+            skipped += 1
+        else:
+            released += 1
+    return {"released": released, "skipped": skipped}
+
+
 @router.post("/jobs/{job_id}/release-review")
 async def release_job_review(job_id: str, payload: ReleaseReviewIn, request: Request, user: CurrentUser, db: AsyncSession = Db):
     from .redis_store import cache_job
@@ -535,6 +586,8 @@ async def release_job_review(job_id: str, payload: ReleaseReviewIn, request: Req
         raise HTTPException(404, "任务不存在")
     if job.status != "failed" or not needs_provider_reconciliation(job) or job.provider_task_id:
         raise HTTPException(409, "仅允许解除无平台工单号的待核对失败任务；已受理任务请同步")
+    if job.worker_id and job.lease_expires_at and job.lease_expires_at > utcnow():
+        raise HTTPException(409, "该工单正在核对，请稍后重试")
     before = {"phase": job.phase, "error": job.error}
     job.phase = "failed"
     job.error = "平台未受理，人工核查已解除限制，可重新生成"
@@ -542,6 +595,61 @@ async def release_job_review(job_id: str, payload: ReleaseReviewIn, request: Req
     job.request = {**(job.request or {}), "_manualResolution": {"reason": payload.reason.strip(), "actor": user.id, "resolvedAt": utcnow().isoformat(), "before": before}}
     job.updated_at = utcnow()
     await audit(db, request, user, "job.release_review", "generation_job", job.id, before, job.request["_manualResolution"])
+    await db.commit()
+    await cache_job(job.id, job_manager._from_model(job).public())
+    return {"id": job.id, "retryAllowed": True}
+
+
+class AllowRetryWithUncertainSupplierIn(BaseModel):
+    reason: str = Field(min_length=5, max_length=2000)
+    acknowledge_possible_duplicate: bool
+
+
+@router.post("/jobs/{job_id}/allow-retry-with-uncertain-supplier")
+async def allow_retry_with_uncertain_supplier(job_id: str, payload: AllowRetryWithUncertainSupplierIn, request: Request, user: CurrentUser, db: AsyncSession = Db):
+    from . import all_in_one
+    from .redis_store import cache_job
+
+    require_admin(user)
+    if not payload.acknowledge_possible_duplicate or len(payload.reason.strip()) < 5:
+        raise HTTPException(422, "请确认重复生成风险并填写授权依据")
+    job = await db.get(GenerationJobModel, job_id)
+    if not job or job.deleted_at:
+        raise HTTPException(404, "任务不存在")
+    platform_id = job.provider_task_id
+    if job.kind != "video" or job.provider != "all-in-one" or not platform_id or job.status != "failed" or not needs_provider_reconciliation(job):
+        raise HTTPException(409, "仅可处理已有平台工单的待核对视频")
+
+    try:
+        data = await all_in_one.query_task("video", platform_id, user_id=job.user_id)
+    except Exception as exc:
+        raise HTTPException(502, "未能核实平台原工单状态") from exc
+    if (
+        data.get("id") != platform_id
+        or data.get("kind") != "video"
+        or data.get("status") != "FAILED"
+        or data.get("requires_reconciliation") is not True
+        or data.get("provider_task_id")
+        or data.get("resultUrls")
+    ):
+        raise HTTPException(409, "平台原工单不符合无渠道任务 ID 的人工核查条件")
+
+    await db.refresh(job, with_for_update=True)
+    if (
+        job.deleted_at
+        or job.provider_task_id != platform_id
+        or job.status != "failed"
+        or not needs_provider_reconciliation(job)
+        or (job.worker_id and job.lease_expires_at and job.lease_expires_at > utcnow())
+    ):
+        raise HTTPException(409, "工单状态已变化，请刷新后再试")
+    before = {"phase": job.phase, "error": job.error}
+    decision = {"platformTaskId": platform_id, "reason": payload.reason.strip(), "actor": user.id, "resolvedAt": utcnow().isoformat(), "supplierAcceptance": "unknown"}
+    job.phase = "failed"
+    job.error = "管理员已授权重新生成，原平台工单仍待核账"
+    job.worker_id = job.lease_expires_at = job.reconciliation_next_at = None
+    job.request = {**(job.request or {}), "_adminRetryOverride": decision}
+    await audit(db, request, user, "job.allow_retry_with_uncertain_supplier", "generation_job", job.id, before, decision)
     await db.commit()
     await cache_job(job.id, job_manager._from_model(job).public())
     return {"id": job.id, "retryAllowed": True}
@@ -606,7 +714,13 @@ async def sync_generation_job(job_id: str, request: Request, user: CurrentUser, 
     confirmed = confirmed_generation_failure if model.kind == "video" else confirmed_failure
     if failed and model.provider == "all-in-one" and not confirmed(model.provider_task_id, data):
         await db.refresh(model, with_for_update=True)
-        if model.status != "succeeded" and not model.worker_id and (model.request or {}).get("_verifiedFailureTaskId") != model.provider_task_id:
+        snapshot = model.request or {}
+        if (
+            model.status != "succeeded"
+            and not model.worker_id
+            and snapshot.get("_verifiedFailureTaskId") != model.provider_task_id
+            and (snapshot.get("_adminRetryOverride") or {}).get("platformTaskId") != model.provider_task_id
+        ):
             from .jobs import record_media_usage
 
             model.status, model.phase = "failed", "manual_review"

@@ -51,6 +51,7 @@ def unverified_video_failure():
         & job.provider_task_id.is_not(None)
         & (job.provider_task_id != "")
         & ~func.coalesce(job.request["_verifiedFailureTaskId"].as_string() == job.provider_task_id, False)
+        & ~func.coalesce(job.request["_adminRetryOverride"]["platformTaskId"].as_string() == job.provider_task_id, False)
     )
 
 
@@ -63,6 +64,8 @@ def needs_provider_reconciliation(job) -> bool:
         from .all_in_one import confirmed_generation_failure
 
         snapshot = job.request or {}
+        if (snapshot.get("_adminRetryOverride") or {}).get("platformTaskId") == job.provider_task_id:
+            return False
         return snapshot.get("_verifiedFailureTaskId") != job.provider_task_id and not confirmed_generation_failure(
             job.provider_task_id, snapshot.get("_providerTerminalResponse") or {}
         )
