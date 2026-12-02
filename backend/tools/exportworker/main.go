@@ -74,15 +74,16 @@ func run() error {
 	return serve(stop, r, store, c)
 }
 
-func workerStatus(r repository, status string, active int) {
+func workerStatus(r repository, status string, active int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := r.db.Exec(ctx, `UPDATE worker_instances SET status=$2,active_job_count=$3,last_heartbeat_at=now(),updated_at=now(),
- draining_at=CASE WHEN $2='draining' THEN coalesce(draining_at,now()) ELSE draining_at END,
- stopped_at=CASE WHEN $2='stopped' THEN now() ELSE stopped_at END WHERE id=$1`, r.owner, status, active)
+ draining_at=CASE WHEN $2::varchar='draining' THEN coalesce(draining_at,now()) ELSE draining_at END,
+ stopped_at=CASE WHEN $2::varchar='stopped' THEN now() ELSE stopped_at END WHERE id=$1`, r.owner, status, active)
 	if err != nil {
-		log.Print("could not update export worker heartbeat")
+		log.Printf("could not update export worker heartbeat: %v", err)
 	}
+	return err
 }
 
 func serve(stop context.Context, r repository, store storage, c config) error {

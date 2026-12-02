@@ -26,24 +26,41 @@ func TestPostgresExportLifecycle(t *testing.T) {
 	}
 	first := repository{db: db, owner: "first-worker", leaseSeconds: 60}
 	second := repository{db: db, owner: "second-worker", leaseSeconds: 60}
+	if _, err = db.Exec(ctx, `INSERT INTO worker_instances(id,hostname,pid,version,kinds,providers,status,active_job_count,started_at,last_heartbeat_at,created_at,updated_at)
+ VALUES($1,'test-host',1,'test','["export"]','[]','running',0,now(),now()-interval '5 minutes',now(),now())`, first.owner); err != nil {
+		t.Fatal(err)
+	}
+	if err = workerStatus(first, "draining", 1); err != nil {
+		t.Fatal(err)
+	}
+	var heartbeatOK bool
+	if err = db.QueryRow(ctx, `SELECT status='draining' AND active_job_count=1 AND draining_at IS NOT NULL
+ AND last_heartbeat_at>now()-interval '5 seconds' FROM worker_instances WHERE id=$1`, first.owner).Scan(&heartbeatOK); err != nil || !heartbeatOK {
+		t.Fatalf("worker heartbeat not persisted: %v", err)
+	}
+	if _, err = db.Exec(ctx, `UPDATE generation_jobs SET created_at=now()-interval '1 hour'
+ WHERE id IN ('go-job-a','go-job-bundle')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, `UPDATE material_exports SET created_at=now()-interval '1 minute' WHERE id='go-export-bundle'`); err != nil {
+		t.Fatal(err)
+	}
+	firstClaim, err := first.claim(ctx, 5, 1)
+	if err != nil || len(firstClaim) != 1 || firstClaim[0].Task != "go-task-bundle" {
+		t.Fatalf("claim should prefer earlier export within a batch: %v: %v", firstClaim, err)
+	}
+	bundle := firstClaim[0]
 	jobs, err := first.claim(ctx, 5, 5)
-	if err != nil || len(jobs) != 2 || jobs[0].Project != "go-project-a" || jobs[1].Project != "go-project-a" {
-		t.Fatalf("claim %v: %v", jobs, err)
+	if err != nil || len(jobs) != 1 || jobs[0].Task != "go-task-a" {
+		t.Fatalf("remaining claim %v: %v", jobs, err)
 	}
 	if next, err := second.claim(ctx, 5, 5); err != nil || len(next) != 0 {
 		t.Fatalf("switched projects while first is active: %v %v", next, err)
 	}
 	j := jobs[0]
-	if j.Task != "go-task-a" {
-		j = jobs[1]
-	}
 	m, err := first.manifest(ctx, j)
 	if err != nil || len(m.sources) != 1 || m.sources[0].Name != "videos/01.mp4" || m.sources[0].Bytes != 1234 || !strings.Contains(m.markdown, "场景：") {
 		t.Fatalf("bad manifest: %+v %v", m, err)
-	}
-	bundle := jobs[0]
-	if bundle.ID == j.ID {
-		bundle = jobs[1]
 	}
 	bm, err := first.manifest(ctx, bundle)
 	if err != nil || !bm.bundle || len(bm.sources) != 1 || bm.sources[0].Name != "member.zip" {

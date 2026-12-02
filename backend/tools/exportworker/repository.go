@@ -47,8 +47,9 @@ func (r repository) claim(ctx context.Context, capacity, free int) ([]job, error
   ORDER BY (status='running') DESC,created_at,id LIMIT 1
  ), next AS (
   SELECT j.id FROM generation_jobs j JOIN leader l ON j.project_id IS NOT DISTINCT FROM l.project_id
+  LEFT JOIN material_exports e ON e.id=j.request->>'export_id' AND e.generation_job_id=j.id
   WHERE j.kind='export' AND j.status='queued' AND j.deleted_at IS NULL
-  ORDER BY j.created_at,j.id LIMIT $1 FOR UPDATE OF j SKIP LOCKED
+  ORDER BY j.created_at,e.created_at NULLS LAST,j.id LIMIT $1 FOR UPDATE OF j SKIP LOCKED
  )
  UPDATE generation_jobs j SET status='running',phase='executing',worker_id=$2,claimed_at=now(),started_at=coalesce(started_at,now()),
  heartbeat_at=now(),lease_expires_at=now()+make_interval(secs=>$3),updated_at=now()
