@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -31,6 +32,7 @@ type Config struct {
 	InFlight int
 	Jobs     []Spec
 	Limit    int64
+	Plan     bool
 }
 type Part struct {
 	ETag    string
@@ -42,8 +44,52 @@ type Result struct {
 	Index    int
 	Download int64
 	GetQoS   int
-	Parts    []Part
+	Parts    []*Part
 	Failure  string
+}
+
+type byteCount int64
+
+func (c *byteCount) Write(p []byte) (int, error) {
+	*c += byteCount(len(p))
+	return len(p), nil
+}
+
+func addMarkdown(writer *zip.Writer, markdown string) error {
+	member, err := writer.Create("prompts.md")
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(member, markdown)
+	return err
+}
+
+// Empty STORE entries have the same ZIP32 overhead as their populated versions.
+func plannedBytes(task Spec) int64 {
+	if len(task.Sources)+1 >= math.MaxUint16 {
+		return 0
+	}
+	var media int64
+	for _, source := range task.Sources {
+		if source.Bytes <= 0 || source.Bytes >= math.MaxUint32-media {
+			return 0
+		}
+		media += source.Bytes
+	}
+	var overhead byteCount
+	writer := zip.NewWriter(&overhead)
+	for _, source := range task.Sources {
+		if _, err := writer.CreateHeader(&zip.FileHeader{Name: source.Name, Method: zip.Store}); err != nil {
+			return 0
+		}
+	}
+	if addMarkdown(writer, task.Markdown) != nil || writer.Close() != nil {
+		return 0
+	}
+	if total := media + int64(overhead); total < math.MaxUint32 {
+		return total
+	}
+	return 0
 }
 
 var client = &http.Client{
@@ -80,13 +126,13 @@ func upload(ctx context.Context, url string, payload []byte) Part {
 type Pending struct {
 	ctx      context.Context
 	cancel   context.CancelCauseFunc
+	input    *json.Decoder
 	urls     []string
 	partSize int
 	buf      []byte
-	finished []Part
+	finished []*Part
 	wg       sync.WaitGroup
 	slots    chan struct{}
-	number   int
 	limit    int64
 	total    int64
 }
@@ -95,26 +141,39 @@ func (s *Pending) submit() error {
 	if len(s.buf) == 0 {
 		return nil
 	}
-	if s.number >= len(s.urls) {
-		return fmt.Errorf("no signed part available")
-	}
 	if err := context.Cause(s.ctx); err != nil {
 		return err
+	}
+	if len(s.urls) == 0 {
+		first := len(s.finished) + 1
+		var batch struct {
+			First int
+			Parts []string
+		}
+		if err := progress.Encode(map[string]int{"needPartsFrom": first}); err != nil {
+			return fmt.Errorf("part request pipe")
+		}
+		if err := s.input.Decode(&batch); err != nil || batch.First != first || len(batch.Parts) == 0 || first+len(batch.Parts)-1 > 10000 {
+			return fmt.Errorf("invalid signed part batch")
+		}
+		s.urls = batch.Parts
 	}
 	select {
 	case s.slots <- struct{}{}:
 	case <-s.ctx.Done():
 		return context.Cause(s.ctx)
 	}
-	n, data := s.number, s.buf
-	s.number++
+	url, data := s.urls[0], s.buf
+	s.urls = s.urls[1:]
 	s.buf = nil
+	// Keep this upload's result stable while the producer appends later parts.
+	part := new(Part)
+	s.finished = append(s.finished, part)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer func() { buffers.Put(data[:0]); <-s.slots }()
-		part := upload(s.ctx, s.urls[n], data)
-		s.finished[n] = part
+		*part = upload(s.ctx, url, data)
 		if part.Failure != "" {
 			s.cancel(fmt.Errorf("upload failed: %s", part.Failure))
 		}
@@ -149,11 +208,11 @@ func (s *Pending) Write(p []byte) (int, error) {
 	return length, nil
 }
 
-func runJob(task Spec, config Config) (result Result) {
+func runJob(task Spec, config Config, input *json.Decoder) (result Result) {
 	result.Index = task.Index
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	sink := &Pending{ctx: ctx, cancel: cancel, urls: task.Parts, partSize: config.PartSize, finished: make([]Part, len(task.Parts)), slots: make(chan struct{}, config.InFlight), limit: config.Limit}
+	sink := &Pending{ctx: ctx, cancel: cancel, input: input, urls: task.Parts, partSize: config.PartSize, slots: make(chan struct{}, config.InFlight), limit: config.Limit}
 	defer func() {
 		if result.Failure != "" && context.Cause(ctx) == nil {
 			cancel(fmt.Errorf("%s", result.Failure))
@@ -202,12 +261,7 @@ func runJob(task Spec, config Config) (result Result) {
 			return
 		}
 	}
-	member, err := writer.Create("prompts.md")
-	if err != nil {
-		result.Failure = "Markdown setup"
-		return
-	}
-	if _, err = io.WriteString(member, task.Markdown); err != nil {
+	if err := addMarkdown(writer, task.Markdown); err != nil {
 		result.Failure = "Markdown write"
 		return
 	}
@@ -220,7 +274,7 @@ func runJob(task Spec, config Config) (result Result) {
 		return
 	}
 	sink.wg.Wait()
-	result.Parts = sink.finished[:sink.number]
+	result.Parts = sink.finished
 	for _, part := range result.Parts {
 		if part.Failure != "" {
 			result.Failure = part.Failure
@@ -232,9 +286,22 @@ func runJob(task Spec, config Config) (result Result) {
 
 func main() {
 	var config Config
-	if json.NewDecoder(os.Stdin).Decode(&config) != nil || len(config.Jobs) != 1 {
+	input := json.NewDecoder(os.Stdin)
+	if input.Decode(&config) != nil || len(config.Jobs) != 1 {
 		os.Exit(2)
 	}
-	result := runJob(config.Jobs[0], config)
+	task := config.Jobs[0]
+	if config.Plan {
+		var initial struct {
+			First int
+			Parts []string
+		}
+		if progress.Encode(map[string]int64{"plannedBytes": plannedBytes(task)}) != nil ||
+			input.Decode(&initial) != nil || initial.First != 1 || len(initial.Parts) == 0 || len(initial.Parts) > 10000 {
+			os.Exit(2)
+		}
+		task.Parts = initial.Parts
+	}
+	result := runJob(task, config, input)
 	progress.Encode(result)
 }

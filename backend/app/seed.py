@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 from sqlalchemy import select, update
@@ -33,7 +34,7 @@ from .storyboard_options import (
     DEFAULT_VISUAL_STYLES,
     seed_item_id,
 )
-from .system_human_media import portrait_key, portrait_url
+from .system_human_media import portrait_file_size, portrait_key, portrait_url
 from .system_humans import SYSTEM_HUMAN_ASSET_URLS, SYSTEM_HUMANS
 from .video_estimation import video_estimate_policy
 
@@ -796,6 +797,9 @@ async def seed_system_data() -> None:
                 thumbnail_url = headshot.get("avatar_thumbnail_url", thumbnail_url)
             asset_avatar_url = SYSTEM_HUMAN_ASSET_URLS.get(data["asset_code"])
             asset_avatar_url = headshot.get("asset_avatar_url", asset_avatar_url)
+            recorded_size = headshot.get("avatar_file_size")
+            if type(recorded_size) is not int or recorded_size <= 0:
+                recorded_size = None
             if not human:
                 human = DigitalHumanModel(
                     id=human_id,
@@ -807,6 +811,7 @@ async def seed_system_data() -> None:
                     avatar_prompt=data["system_prompt"],
                     description=data["appearance_style"],
                     avatar_url=avatar_url,
+                    avatar_file_size=(recorded_size if avatar_url == headshot.get("avatar_url") else None) or await asyncio.to_thread(portrait_file_size, avatar_url),
                     avatar_thumbnail_url=thumbnail_url,
                     asset_avatar_url=asset_avatar_url,
                     **{key: value for key, value in data.items() if key != "category"},
@@ -817,6 +822,11 @@ async def seed_system_data() -> None:
                 # 保留 Alembic 迁移选定的头像版本，启动时仅补缺失值。
                 if not human.avatar_url:
                     human.avatar_url = avatar_url
+                    human.avatar_file_size = None
+                if human.avatar_file_size is None:
+                    human.avatar_file_size = (recorded_size if human.avatar_url == headshot.get("avatar_url") else None) or await asyncio.to_thread(
+                        portrait_file_size, human.avatar_url
+                    )
                 if not human.avatar_thumbnail_url:
                     human.avatar_thumbnail_url = thumbnail_url
                 # 系统人物重制后会重新注册供应商资产；启动 seed 不得用代码中的历史

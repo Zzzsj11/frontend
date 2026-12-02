@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 FIELDS = {
     "avatar_url",
+    "avatar_file_size",
     "avatar_thumbnail_url",
     "asset_avatar_url",
     "description",
@@ -104,8 +105,14 @@ def compile_mapping(document, revision, parent):
             or old.get("id") != row["id"]
         ):
             raise ValueError("Private, deleted or unprepared asset is not permitted")
-        if set(updates) != FIELDS or not all(
-            isinstance(v, str) for v in updates.values()
+        if (
+            set(updates) != FIELDS
+            or not all(
+                isinstance(updates[field], str)
+                for field in FIELDS - {"avatar_file_size"}
+            )
+            or type(updates["avatar_file_size"]) is not int
+            or updates["avatar_file_size"] <= 0
         ):
             raise ValueError("Unexpected asset update columns")
         hosts = []

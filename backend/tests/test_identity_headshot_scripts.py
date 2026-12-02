@@ -450,6 +450,7 @@ async def test_replace_yinghe_only_mapping_backup_and_pixels(replacer, monkeypat
     assert updates["avatar_thumbnail_url"] == "https://tos.invalid/" + mapping["thumbnail_key"]
     calls = replacer.get_storage.return_value.put_bytes.await_args_list
     assert len(calls) == 2
+    assert updates["avatar_file_size"] == len(calls[0].args[1])
     for call, size in zip(calls, [(1024, 1536), (320, 480)]):
         key, content, content_type = call.args
         assert key.startswith("system/digital-humans/")

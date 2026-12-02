@@ -52,7 +52,7 @@ def apply(connection, manifest):
     operations = Operations(MigrationContext.configure(connection))
     now = datetime.now(timezone.utc)
     for item, before, after in prepared:
-        operations.execute(humans.update().where(humans.c.id == item["id"], humans.c.user_id == user_id).values(**after, updated_at=now))
+        operations.execute(humans.update().where(humans.c.id == item["id"], humans.c.user_id == user_id).values(**after, avatar_file_size=None, updated_at=now))
         operations.execute(
             logs.insert().values(
                 id="portrait-" + uuid.uuid4().hex,

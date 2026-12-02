@@ -36,7 +36,7 @@ func TestFailedPartCancelsSourceAndSkipsLaterObjects(t *testing.T) {
 	for i := 0; i < 128; i++ {
 		job.Parts = append(job.Parts, server.URL+"/part")
 	}
-	result := runJob(job, Config{PartSize: 1024, InFlight: 1, Limit: 1024 * 1024})
+	result := runJob(job, Config{PartSize: 1024, InFlight: 1, Limit: 1024 * 1024}, nil)
 	if !strings.Contains(result.Failure, "part HTTP 503") || later.Load() != 0 {
 		t.Fatalf("failure=%q later GETs=%d", result.Failure, later.Load())
 	}

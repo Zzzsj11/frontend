@@ -35,6 +35,7 @@ def test_generated_asset_migration_applies_once_and_rejects_stale_or_private():
         old = {k: v.isoformat() if isinstance(v, datetime) else v for k, v in old.items()}
         updates = {k: "" for k in runpy.run_path(str(SCRIPT))["FIELDS"]}
         updates.update(avatar_url="https://tos.test/new.jpg", avatar_thumbnail_url="https://tos.test/thumb.jpg", asset_avatar_url="asset://fixture", description="identity only")
+        updates["avatar_file_size"] = 4096
         document = {
             "schema_version": 1,
             "status": "prepared",
@@ -52,6 +53,7 @@ def test_generated_asset_migration_applies_once_and_rejects_stale_or_private():
         with Operations.context(MigrationContext.configure(db)):
             module.upgrade()
         assert db.scalar(sa.select(table.c.avatar_url)) == updates["avatar_url"]
+        assert db.scalar(sa.select(table.c.avatar_file_size)) == 4096
         stamp = db.scalar(sa.select(table.c.updated_at))
         with Operations.context(MigrationContext.configure(db)):
             module.upgrade()

@@ -167,6 +167,7 @@ async def replace(manifest_path: Path, dry_run: bool) -> None:
                 row["status"] = "uploading_original"
                 save_mapping()
                 row["updates"]["avatar_url"] = await storage.put_bytes(row["original_key"], original, "image/jpeg")
+                row["updates"]["avatar_file_size"] = len(original)
                 row["status"] = "uploading_thumbnail"
                 save_mapping()
                 row["updates"]["avatar_thumbnail_url"] = await storage.put_bytes(row["thumbnail_key"], thumbnail, "image/jpeg")

@@ -2339,6 +2339,9 @@ def test_create_human_registers_asset_avatar(client, monkeypatch, owned_avatar_t
 
 def test_update_human_re_registers_asset_avatar_on_avatar_change(client, monkeypatch, owned_avatar_tos) -> None:
     """换图（重新生成形象）后旧资产失效，自动用新图重新注册 asset。"""
+    from app.database import session_factory
+    from app.models import DigitalHumanModel
+
     user_id = client.get("/api/auth/me").json()["id"]
     created: list[str] = []
 
@@ -2346,12 +2349,22 @@ def test_update_human_re_registers_asset_avatar_on_avatar_change(client, monkeyp
         created.append(public_url)
         return f"asset://user-{len(created)}"
 
+    async def fake_file_size(url, owner):
+        assert owner == user_id
+        return 1024 if url.endswith("/old.jpg") else 2048
+
+    async def stored_size(human_id):
+        async with session_factory() as db:
+            return (await db.get(DigitalHumanModel, human_id)).avatar_file_size
+
     monkeypatch.setattr("app.providers.create_real_face_asset", fake_create_asset)
+    monkeypatch.setattr("app.domain._try_portrait_file_size", fake_file_size)
     first = client.post(
         "/api/digital-humans",
         json={"name": "换图人物", "description": "t", "avatar_url": f"https://avatars.tos.test/users/{user_id}/old.jpg", "source": "uploaded"},
     ).json()
     assert first["assetAvatarUrl"] == "asset://user-1"
+    assert asyncio.run(stored_size(first["id"])) == 1024
 
     second = client.patch(
         f"/api/digital-humans/{first['id']}",
@@ -2359,6 +2372,7 @@ def test_update_human_re_registers_asset_avatar_on_avatar_change(client, monkeyp
     )
     assert second.status_code == 200, second.text
     assert second.json()["assetAvatarUrl"] == "asset://user-2"
+    assert asyncio.run(stored_size(first["id"])) == 2048
     assert created == [
         f"https://avatars.tos.test/users/{user_id}/old.jpg",
         f"https://avatars.tos.test/users/{user_id}/new.jpg",

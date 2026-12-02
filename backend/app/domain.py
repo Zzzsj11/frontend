@@ -87,7 +87,7 @@ from .schemas import (
     UserCreate,
     UserUpdate,
 )
-from .storage import download_public_url_to_path, get_storage, is_user_owned_tos_url, safe_key
+from .storage import download_public_url_to_path, get_storage, is_tos_url, is_user_owned_tos_url, safe_key
 from .story_bible import STORY_BIBLE_VERSION, build_ass_story_bible, build_general_story_bible, exact_durations
 from .storyboard_batch import (
     StoryboardBatch,
@@ -109,6 +109,7 @@ from .storyboard_prompt import (
     generate_storyboard_line,
     regenerate_ass_scene_segment,
 )
+from .system_human_media import portrait_file_size
 from .token_usage import add_llm_call_log, add_token_usage, normalize_usage
 from .usage_quota import consume_daily_quota, reserve_video_admission
 
@@ -2253,6 +2254,22 @@ async def _sync_human_asset_avatar(human: DigitalHumanModel) -> None:
         )
 
 
+async def _try_portrait_file_size(url: str | None, user_id: str) -> int | None:
+    if not url or not is_user_owned_tos_url(url, user_id):
+        return None
+    try:
+        if is_tos_url(url):
+            async with httpx.AsyncClient(timeout=3, follow_redirects=False) as client:
+                response = await client.head(url, headers={"Accept-Encoding": "identity"})
+                response.raise_for_status()
+                size = int(response.headers.get("Content-Length", "0"))
+                return size if size > 0 else None
+        return await asyncio.wait_for(asyncio.to_thread(portrait_file_size, url), timeout=3)
+    except Exception:
+        logger.warning("Unable to read portrait file size; export will use estimated signing")
+        return None
+
+
 @router.post("/digital-humans", status_code=201)
 async def create_human(payload: DigitalHumanCreate, user: CurrentUser, db: AsyncSession = Db) -> dict:
     if not is_user_owned_tos_url(payload.avatar_url, user.id) or (payload.avatar_thumbnail_url and not is_user_owned_tos_url(payload.avatar_thumbnail_url, user.id)):
@@ -2283,7 +2300,8 @@ async def create_human(payload: DigitalHumanCreate, user: CurrentUser, db: Async
         style = await db.get(DigitalHumanStyleModel, payload.style_id)
         if not style or style.deleted_at is not None or (style.scope != "system" and style.user_id != user.id):
             raise HTTPException(422, "角色分类不可用")
-    item = DigitalHumanModel(id=human_id, user_id=user.id, scope="private", **payload.model_dump(exclude={"source_job_id"}))
+    size = await _try_portrait_file_size(payload.avatar_url, user.id)
+    item = DigitalHumanModel(id=human_id, user_id=user.id, scope="private", avatar_file_size=size, **payload.model_dump(exclude={"source_job_id"}))
     db.add(item)
     await db.commit()
     await _sync_human_asset_avatar(item)
@@ -2312,6 +2330,7 @@ async def update_human(human_id: str, payload: DigitalHumanUpdate, user: Current
     # 换图后旧资产链接失效，必须重新注册。
     if "avatar_url" in payload.model_dump(exclude_unset=True):
         item.asset_avatar_url = None
+        item.avatar_file_size = await _try_portrait_file_size(item.avatar_url, user.id)
         await db.commit()
         await _sync_human_asset_avatar(item)
     await db.commit()
@@ -3090,12 +3109,41 @@ async def _run_material_export(export_id: str, job: Job) -> dict:
                 line_values = [
                     {"id": line.id, "lyrics": line.lyrics, "shot_type": line.shot_type, "scene_prompt": line.scene_prompt, "shot_prompt": line.shot_prompt} for line in lines
                 ]
-                asset_values = [{"id": asset.id, "line_id": asset.storyboard_line_id, "video_url": asset.video_url, "is_current": asset.is_current} for asset in shot_assets]
+                asset_values = [
+                    {"id": asset.id, "line_id": asset.storyboard_line_id, "video_url": asset.video_url, "is_current": asset.is_current, "file_size": asset.file_size}
+                    for asset in shot_assets
+                ]
                 human_values = [
-                    {"id": human.id, "name": human.name, "asset_code": human.asset_code, "avatar_url": human.avatar_url}
+                    {
+                        "id": human.id,
+                        "name": human.name,
+                        "asset_code": human.asset_code,
+                        "avatar_url": human.avatar_url,
+                        "file_size": human.avatar_file_size,
+                        "scope": human.scope,
+                    }
                     for human_id in human_ids
                     if (human := humans_by_id.get(human_id)) and human.avatar_url
                 ]
+            for human in human_values:
+                if human["scope"] == "private" and human["file_size"] is None:
+                    size = await _try_portrait_file_size(human["avatar_url"], job.user_id)
+                    if size is not None:
+                        human["file_size"] = size
+                        async with session_factory() as session:
+                            await session.execute(
+                                update(DigitalHumanModel)
+                                .where(
+                                    DigitalHumanModel.id == human["id"],
+                                    DigitalHumanModel.user_id == job.user_id,
+                                    DigitalHumanModel.scope == "private",
+                                    DigitalHumanModel.deleted_at.is_(None),
+                                    DigitalHumanModel.avatar_url == human["avatar_url"],
+                                    DigitalHumanModel.avatar_file_size.is_(None),
+                                )
+                                .values(avatar_file_size=size)
+                            )
+                            await session.commit()
             # 每镜只导出当前选中版（is_current）；无当前版的行回退到最新一版（asset_values 按创建时间升序，后者覆盖前者）
             current_by_line: dict[str, dict] = {}
             for asset in asset_values:
@@ -3108,14 +3156,14 @@ async def _run_material_export(export_id: str, job: Job) -> dict:
             for index, line in enumerate(line_values, start=1):
                 asset = current_by_line.get(line["id"])
                 if asset:
-                    downloads.append({"url": asset["video_url"], "arcname": f"videos/{index:02d}.mp4"})
+                    downloads.append({"url": asset["video_url"], "arcname": f"videos/{index:02d}.mp4", "bytes": asset["file_size"]})
             human_filenames: list[tuple[dict, str]] = []
             for index, human in enumerate(human_values, start=1):
                 source_suffix = Path(urlsplit(human["avatar_url"]).path).suffix.lower()
                 suffix = source_suffix if source_suffix in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
                 filename = f"{index:02d}-{human['asset_code'] or human['id']}{suffix}"
                 human_filenames.append((human, filename))
-                downloads.append({"url": human["avatar_url"], "arcname": f"characters/{filename}"})
+                downloads.append({"url": human["avatar_url"], "arcname": f"characters/{filename}", "bytes": human["file_size"]})
             total_assets = len(downloads)
             await _set_export_progress(export_id, job, 5, "正在整理视频脚本与素材", total_assets=total_assets)
             markdown = [f"# {project_name} · {task_title}", "", "## 整体提示词", "", overall_prompt or "（未填写）", "", "## 分镜提示词", ""]

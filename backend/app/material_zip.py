@@ -6,6 +6,7 @@ import logging
 import os
 import zipfile
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from urllib.parse import quote
 
 import httpx
@@ -17,6 +18,8 @@ from .storage import stream_public_download
 
 logger = logging.getLogger(__name__)
 PART_BYTES = 16 * 1024**2
+ESTIMATED_SOURCE_BYTES = 30 * 1024**2
+REFILL_PARTS = 16
 SOURCE_LIMIT = 500 * 1024**2
 HELPER = "/usr/local/bin/mv-streamzip"
 Progress = Callable[[int, int], Awaitable[None]]
@@ -54,15 +57,16 @@ async def _oss_operation(call, *args, **kwargs):
 
 
 async def _run_helper(bucket, object_key: str, upload_id: str, sources: list[dict], markdown: str, limit: int, progress: Progress):
-    maximum = min(limit, SOURCE_LIMIT * len(sources) + len(markdown.encode()) + 4096 * (len(sources) + 1))
-    part_count = (maximum + PART_BYTES - 1) // PART_BYTES
-    if part_count > 10000:
-        raise ValueError("素材包超过 OSS 分片数量限额")
+    estimate = ESTIMATED_SOURCE_BYTES * len(sources) + len(markdown.encode()) + 4096 * (len(sources) + 1)
+    max_parts = min(10000, (limit + PART_BYTES - 1) // PART_BYTES)
+    plan = all(source.get("Bytes", 0) > 0 for source in sources)
+    estimated_parts = min(max_parts, (estimate + PART_BYTES - 1) // PART_BYTES)
+    signed_through = 0 if plan else estimated_parts
 
-    def sign() -> list[str]:
-        return [bucket.sign_url("PUT", object_key, 7200, params={"partNumber": str(i), "uploadId": upload_id}, slash_safe=True) for i in range(1, part_count + 1)]
+    def sign(first: int, last: int) -> list[str]:
+        return [bucket.sign_url("PUT", object_key, 7200, params={"partNumber": str(i), "uploadId": upload_id}, slash_safe=True) for i in range(first, last + 1)]
 
-    urls = await asyncio.to_thread(sign)
+    urls = await asyncio.to_thread(sign, 1, signed_through) if signed_through else []
     process = await asyncio.create_subprocess_exec(
         HELPER,
         stdin=asyncio.subprocess.PIPE,
@@ -72,14 +76,30 @@ async def _run_helper(bucket, object_key: str, upload_id: str, sources: list[dic
         limit=2**20,
     )
     try:
-        process.stdin.write(json.dumps({"PartSize": PART_BYTES, "InFlight": 2, "Limit": limit, "Jobs": [{"Sources": sources, "Parts": urls, "Markdown": markdown}]}).encode())
+        config = {"PartSize": PART_BYTES, "InFlight": 2, "Limit": limit, "Plan": plan, "Jobs": [{"Sources": sources, "Parts": urls, "Markdown": markdown}]}
+        process.stdin.write(json.dumps(config).encode() + b"\n")
         await process.stdin.drain()
-        process.stdin.close()
         result = None
         async for line in process.stdout:
             event = json.loads(line)
             if "processed" in event:
                 await progress(event["processed"], event["bytes"])
+            elif "plannedBytes" in event:
+                size = event["plannedBytes"]
+                if not plan or signed_through or type(size) is not int or size < 0:
+                    raise RuntimeError("无效的 ZIP 大小计划")
+                signed_through = (size + PART_BYTES - 1) // PART_BYTES if 0 < size <= limit else estimated_parts
+                urls = await asyncio.to_thread(sign, 1, signed_through)
+                process.stdin.write(json.dumps({"First": 1, "Parts": urls}).encode() + b"\n")
+                await process.stdin.drain()
+            elif "needPartsFrom" in event:
+                first = event["needPartsFrom"]
+                if first != signed_through + 1 or first > max_parts:
+                    raise RuntimeError("无效的 OSS 分片补签请求")
+                signed_through = min(first + REFILL_PARTS - 1, max_parts)
+                urls = await asyncio.to_thread(sign, first, signed_through)
+                process.stdin.write(json.dumps({"First": first, "Parts": urls}).encode() + b"\n")
+                await process.stdin.drain()
             else:
                 result = event
         if await process.wait() or not result or result["Failure"]:
@@ -87,8 +107,10 @@ async def _run_helper(bucket, object_key: str, upload_id: str, sources: list[dic
         parts = result["Parts"]
         return [PartInfo(i, part["ETag"]) for i, part in enumerate(parts, 1)], sum(part["Size"] for part in parts), result["Download"]
     finally:
+        process.stdin.close()
         if process.returncode is None:
-            process.terminate()
+            with suppress(ProcessLookupError):
+                process.terminate()
             await process.wait()
 
 
@@ -138,7 +160,7 @@ async def stream_material_zip(key: str, items: list[dict], markdown: str | None,
     completed = False
     try:
         upload_id = (await asyncio.shield(initialization)).upload_id
-        sources = [{"URL": internal_read_url(item["url"]), "Name": item["arcname"]} for item in items]
+        sources = [{"URL": internal_read_url(item["url"]), "Name": item["arcname"], "Bytes": item.get("bytes") or 0} for item in items]
         if markdown is not None and all(source["URL"] for source in sources) and os.access(HELPER, os.X_OK):
             parts, size, processed_bytes = await _run_helper(bucket, object_key, upload_id, sources, markdown, limit, progress)
         else:
