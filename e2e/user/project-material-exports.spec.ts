@@ -6,6 +6,15 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   let complete = false
   const submitted: string[] = []
   let attempts = 0
+  let activeExports = false
+  let firstReady = false
+  const exportStatuses = () =>
+    ['one', 'two'].map((taskId) => ({
+      id: taskId,
+      taskId,
+      status: taskId === 'two' || firstReady ? 'ready' : 'running',
+      createdAt: '2026-10-09T00:00:00Z',
+    }))
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname
     if (!path.startsWith('/api/')) return route.continue()
@@ -15,6 +24,7 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
           {
             id: 'project',
             name: '追梦',
+            hasActiveMaterialExports: activeExports && !firstReady,
             tasks: [
               { id: 'one', title: '分镜一', videoProgress: { completed: 19, total: 19 } },
               { id: 'two', title: '分镜二', videoProgress: { completed: 17, total: 19 } },
@@ -22,6 +32,9 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
           },
         ],
       })
+    }
+    if (path === '/api/projects/project/material-exports' && route.request().method() === 'GET') {
+      return route.fulfill({ json: exportStatuses() })
     }
     if (
       path.startsWith('/api/digital-human') ||
@@ -54,14 +67,10 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
       }
       const taskIds = ['one', 'two']
       submitted.push(...taskIds)
+      activeExports = true
       return route.fulfill({
         status: 202,
-        json: taskIds.map((taskId) => ({
-          id: taskId,
-          taskId,
-          status: 'ready',
-          createdAt: '2026-10-09T00:00:00Z',
-        })),
+        json: exportStatuses(),
       })
     }
     if (path.endsWith('/bundle')) {
@@ -89,20 +98,22 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
     }),
   )
   await page.goto('/project-materials-fixture')
-  await page.evaluate(async () => {
-    const load = (path: string) => import(/* @vite-ignore */ path)
-    const { createApp, h } = await load('/node_modules/.vite/deps/vue.js')
-    const { createPinia } = await load('/node_modules/.vite/deps/pinia.js')
-    const { useProjectStore } = await load('/src/stores/project.ts')
-    const { default: Sidebar } = await load('/src/components/SongSidebar.vue')
-    const { default: Dialog } = await load('/src/components/ConfirmDialog.vue')
-    await load('/src/style.css')
-    const pinia = createPinia()
-    useProjectStore(pinia)
-    createApp({ render: () => h('div', [h(Sidebar), h(Dialog)]) })
-      .use(pinia)
-      .mount('#fixture')
-  })
+  const mount = () =>
+    page.evaluate(async () => {
+      const load = (path: string) => import(/* @vite-ignore */ path)
+      const { createApp, h } = await load('/node_modules/.vite/deps/vue.js')
+      const { createPinia } = await load('/node_modules/.vite/deps/pinia.js')
+      const { useProjectStore } = await load('/src/stores/project.ts')
+      const { default: Sidebar } = await load('/src/components/SongSidebar.vue')
+      const { default: Dialog } = await load('/src/components/ConfirmDialog.vue')
+      await load('/src/style.css')
+      const pinia = createPinia()
+      useProjectStore(pinia)
+      createApp({ render: () => h('div', [h(Sidebar), h(Dialog)]) })
+        .use(pinia)
+        .mount('#fixture')
+    })
+  await mount()
   await expect(page.getByRole('button', { name: /分镜一.*已完成/ })).toBeVisible()
   await expect(page.getByRole('button', { name: /分镜二.*未完成：17\/19/ })).toBeVisible()
   await page.getByRole('button', { name: '导出全部' }).click()
@@ -114,6 +125,12 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   complete = true
   await page.getByRole('button', { name: '导出全部' }).click()
   await expect(page.getByRole('status')).toHaveText('等待导出队列空位')
+  await expect(page.getByRole('status')).toHaveText('正在导出 1/2', { timeout: 10000 })
+  await page.reload()
+  await mount()
+  await expect(page.getByRole('status')).toHaveText('正在导出 1/2')
+  await expect(page.getByRole('button', { name: '导出全部' })).toBeDisabled()
+  firstReady = true
   await expect(page.getByRole('status')).toHaveText('已导出 2 个子项目', { timeout: 10000 })
   expect(submitted).toEqual(['one', 'two'])
   const download = page.waitForEvent('download')

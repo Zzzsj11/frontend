@@ -1,18 +1,47 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import * as api from '../api/domain'
 import { currentSession } from '../api/client'
+import type { MaterialExport } from '../types'
 import { ApiError, reportApiError } from '../errorBus'
 import { confirmDialog } from '../composables/useConfirmDialog'
 import { useProjectStore } from '../stores/project'
 import { abortableSleep } from '../utils/generationPoller'
 
-const props = defineProps<{ projectId: string; projectName: string }>()
+const props = defineProps<{ projectId: string; projectName: string; hasActiveExports?: boolean }>()
 
 const store = useProjectStore()
 const lifetime = new AbortController()
 const busy = ref(false)
 const status = ref('')
+
+const isActive = (item: MaterialExport) => ['queued', 'running'].includes(item.status)
+
+async function watchExports(items: MaterialExport[], signal: AbortSignal) {
+  const ids = new Set(items.map((item) => item.id))
+  while (true) {
+    signal.throwIfAborted()
+    for (const item of items) store._upsertMaterialExport(item)
+    const completed = items.filter((item) => item.status === 'ready').length
+    if (!items.some(isActive)) {
+      const failed = items.find((item) => item.status !== 'ready')
+      if (failed) {
+        const project = store.songProjects.find((entry) => entry.id === props.projectId)
+        const title =
+          project?.tasks.find((task) => task.id === failed.taskId)?.title || failed.taskId
+        throw new Error(`子项目「${title}」导出失败：${failed.error || '请重试'}`)
+      }
+      status.value = `已导出 ${completed} 个子项目`
+      return
+    }
+    status.value = `正在导出 ${completed}/${ids.size}`
+    await abortableSleep(1500, signal)
+    items = (await api.fetchProjectMaterialExports(props.projectId, signal)).filter((item) =>
+      ids.has(item.id),
+    )
+    if (items.length !== ids.size) throw new Error('导出任务已更新，请刷新后查看')
+  }
+}
 
 async function waitForQueue<T>(submit: () => Promise<T>, signal: AbortSignal): Promise<T> {
   while (!signal.aborted) {
@@ -43,23 +72,7 @@ async function run(action: 'export' | 'download') {
         store._upsertMaterialExport(item)
         if (store.activeTaskId === item.taskId) void store._watchMaterialExport(item)
       }
-      // 按顺序查询独立工单，保持轮询数量稳定，切换子项目也不会中断。
-      for (const [index, item] of exports.entries()) {
-        let latest = item
-        while (!signal.aborted && ['queued', 'running'].includes(latest.status)) {
-          status.value = `正在导出 ${index + 1}/${exports.length}`
-          await abortableSleep(3000, signal)
-          signal.throwIfAborted()
-          latest = await api.fetchMaterialExport(item.id, signal)
-          store._upsertMaterialExport(latest)
-        }
-        if (latest.status !== 'ready') {
-          const project = store.songProjects.find((entry) => entry.id === props.projectId)
-          const title = project?.tasks.find((task) => task.id === item.taskId)?.title || item.taskId
-          throw new Error(`子项目「${title}」导出失败：${latest.error || '请重试'}`)
-        }
-      }
-      status.value = `已导出 ${exports.length} 个子项目`
+      await watchExports(exports, signal)
     } else {
       let item = await waitForQueue(
         () => api.bundleProjectMaterials(props.projectId, signal),
@@ -94,6 +107,29 @@ async function run(action: 'export' | 'download') {
     busy.value = false
   }
 }
+
+onMounted(async () => {
+  if (!props.hasActiveExports) return
+  const signal = AbortSignal.any([lifetime.signal, currentSession()])
+  let items: MaterialExport[]
+  try {
+    items = await api.fetchProjectMaterialExports(props.projectId, signal)
+  } catch {
+    return
+  }
+  if (signal.aborted || busy.value || !items.some(isActive)) return
+  busy.value = true
+  try {
+    await watchExports(items, signal)
+  } catch (error) {
+    if (!signal.aborted) {
+      status.value = ''
+      reportApiError(error, '恢复导出进度失败')
+    }
+  } finally {
+    busy.value = false
+  }
+})
 
 onBeforeUnmount(() => lifetime.abort())
 </script>

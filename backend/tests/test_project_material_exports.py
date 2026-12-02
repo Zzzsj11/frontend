@@ -60,6 +60,8 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
     assert [item["taskId"] for item in batch.json()] == [task_id, second_task_id]
     child_exports = [item["id"] for item in batch.json()]
     assert [item["id"] for item in client.post(base, headers=headers).json()] == child_exports
+    assert [item["id"] for item in client.get(base, headers=headers).json()] == child_exports
+    assert client.get("/api/projects", headers=headers).json()[0]["hasActiveMaterialExports"] is True
 
     async def child_exports_ready():
         async with session_factory() as db:
@@ -70,6 +72,8 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
             await db.commit()
 
     asyncio.run(child_exports_ready())
+    assert all(item["status"] == "ready" for item in client.get(base, headers=headers).json())
+    assert not client.get("/api/projects", headers=headers).json()[0].get("hasActiveMaterialExports")
     monkeypatch.setattr(domain, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
     response = client.post(f"{base}/bundle", headers=headers)
     assert response.status_code == 202, response.text
@@ -79,6 +83,7 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
     assert client.post(f"{base}/bundle", headers=headers).json()["id"] == bundle["id"]
     _, foreign = create_and_login_user(client, "foreign-project-bundle")
     assert client.get(f"{base}/plan", headers=foreign).status_code == 404
+    assert client.get(base, headers=foreign).status_code == 404
     assert client.post(f"{base}/bundle", headers=foreign).status_code == 404
     assert client.get(f"/api/material-exports/{bundle['id']}/download", headers=foreign).status_code == 404
 

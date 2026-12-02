@@ -349,7 +349,11 @@ onBeforeUnmount(() => clearInterval(timer))
                 <AppIcon name="trash" :size="12" />
               </button>
             </span>
-            <ProjectMaterialActions :project-id="song.id" :project-name="song.name" />
+            <ProjectMaterialActions
+              :project-id="song.id"
+              :project-name="song.name"
+              :has-active-exports="song.hasActiveMaterialExports"
+            />
           </template>
         </div>
 

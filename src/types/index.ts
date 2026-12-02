@@ -22,6 +22,7 @@ export interface SongTask {
 
 /** 歌曲项目（侧边栏一个目录处理一首歌曲） */
 export interface SongProject {
+  hasActiveMaterialExports?: boolean
   id: string
   /** 歌曲名 / 目录名 */
   name: string

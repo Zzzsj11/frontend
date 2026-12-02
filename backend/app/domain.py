@@ -571,7 +571,29 @@ async def list_projects(user: CurrentUser, db: AsyncSession = Db, limit: int = 1
                 "updatedAt": task.updated_at.isoformat(),
             }
         )
-    return [{**project_json(project), "tasks": by_project.get(project.id, [])} for project in projects]
+    active_export_projects = set(
+        await db.scalars(
+            select(ProjectTaskModel.project_id)
+            .join(MaterialExportModel, MaterialExportModel.project_task_id == ProjectTaskModel.id)
+            .where(
+                ProjectTaskModel.project_id.in_([project.id for project in projects]),
+                ProjectTaskModel.deleted_at.is_(None),
+                MaterialExportModel.user_id == user.id,
+                MaterialExportModel.export_kind == "materials",
+                MaterialExportModel.deleted_at.is_(None),
+                MaterialExportModel.status.in_(("queued", "running")),
+            )
+            .distinct()
+        )
+    )
+    return [
+        {
+            **project_json(project),
+            "tasks": by_project.get(project.id, []),
+            **({"hasActiveMaterialExports": True} if project.id in active_export_projects else {}),
+        }
+        for project in projects
+    ]
 
 
 class ReorderRequest(BaseModel):
@@ -3541,6 +3563,29 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
     if project_batch:
         await project_export_inputs(db, user.id, task.project_id)
     return (await enqueue_material_exports(db, user.id, [task]))[0]
+
+
+@router.get("/projects/{project_id}/material-exports")
+async def get_project_material_exports(project_id: str, user: CurrentUser, db: AsyncSession = Db) -> list[dict]:
+    await owned_project(db, user.id, project_id)
+    exports = MaterialExportModel
+    tasks = ProjectTaskModel
+    rows = await db.scalars(
+        select(exports)
+        .join(tasks, tasks.id == exports.project_task_id)
+        .where(
+            tasks.project_id == project_id,
+            tasks.deleted_at.is_(None),
+            exports.user_id == user.id,
+            exports.export_kind == "materials",
+            exports.deleted_at.is_(None),
+        )
+        .order_by(tasks.sort_order, tasks.created_at, tasks.id, exports.created_at.desc(), exports.id.desc())
+    )
+    latest = {}
+    for row in rows:
+        latest.setdefault(row.project_task_id, row)
+    return [material_export_public(row) for row in latest.values()]
 
 
 @router.post("/projects/{project_id}/material-exports", status_code=202)
