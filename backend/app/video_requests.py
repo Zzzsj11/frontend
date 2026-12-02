@@ -4,10 +4,9 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 
 from .config import settings
-from .h3_prompt_compiler import compile_h3_prompt
+from .h3_prompt_compiler import detect_h3_mode, reference_bindings
 from .models import AiModelModel, AiProviderModel
 from .schemas import VideoGenerationCreate
-from .video_prompt_policy import append_shot_quality_requirements, compile_general_random_provider_prompt
 
 
 def generation_request_snapshot(payload: BaseModel, model: AiModelModel, provider: AiProviderModel) -> dict:
@@ -95,56 +94,20 @@ def compile_video_snapshot(
     original_input,
     submission_input,
     identity_indices,
-    storyboard_type,
-    shot_type,
-    shot_index,
     general_character_fallback=False,
 ):
     is_h3 = bool((model.capabilities or {}).get("h3Modes"))
-    if shot_type:
-        payload.prompt = append_shot_quality_requirements(payload.prompt, shot_type=shot_type)
-    h3_compilation = compile_h3_prompt(payload, identity_reference_indices=identity_indices) if is_h3 else None
-    if h3_compilation:
-        payload.prompt = h3_compilation.prompt
-        if shot_type:
-            payload.prompt = append_shot_quality_requirements(payload.prompt, shot_type=shot_type)
-    source_prompt = payload.prompt
-    general_random_safety = False
-    if storyboard_type == "general_random" and shot_type and not is_h3:
-        payload.prompt, general_random_safety = compile_general_random_provider_prompt(
-            payload.prompt,
-            shot_type=shot_type,
-            shot_index=shot_index,
-        )
     snapshot = generation_request_snapshot(payload, model, provider)
     snapshot["_originalSubmissionInput"] = original_input
     snapshot["_submissionInput"] = submission_input
     snapshot["_identityReferenceIndices"] = sorted(identity_indices)
-    if storyboard_type == "general_random" and shot_type and not is_h3:
-        snapshot.update(
-            {
-                "_sourcePrompt": source_prompt,
-                "_compiledPrompt": payload.prompt,
-                "_promptCompiler": "general-random-provider-safety",
-                "_promptCompilerVersion": 1,
-                "_allowContentSafetyRetry": True,
-                "_generalRandomSafetyCompiled": general_random_safety,
-                "_shotType": shot_type,
-                "_shotIndex": shot_index,
-            }
-        )
     if general_character_fallback:
         snapshot["_generalCharacterTextFallback"] = True
-    if h3_compilation:
+    if is_h3:
         snapshot.update(
             {
-                "_sourcePrompt": h3_compilation.source_prompt,
-                "_compiledPrompt": payload.prompt,
-                "_h3Mode": h3_compilation.mode,
-                "_promptCompiler": h3_compilation.compiler,
-                "_promptCompilerVersion": h3_compilation.version,
-                "_referenceBindings": h3_compilation.reference_bindings,
-                "_promptWarnings": list(h3_compilation.warnings),
+                "_h3Mode": detect_h3_mode(payload),
+                "_referenceBindings": reference_bindings(payload),
                 "_workflowVersion": (model.capabilities or {}).get("workflowVersion"),
                 "_referenceImageCount": len(payload.image_urls),
                 "_identityReferenceIndices": sorted(identity_indices),

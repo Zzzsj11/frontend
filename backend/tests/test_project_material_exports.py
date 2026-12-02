@@ -1,14 +1,17 @@
 import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_multi_user import create_and_login_user
 from test_mv_export import export_case as export_case
 
-from app import domain
+from app import domain, worker
 from app.database import session_factory
 from app.jobs import jobs
 from app.models import GenerationJobModel, MaterialExportModel, ProjectTaskModel, ShotAssetModel, StoryboardLineModel
-from app.worker import _runner
+from app.worker import _claim_batch, _runner
 
 
 def test_project_material_batch_preflight_bundle_and_access(client, export_case, monkeypatch):
@@ -30,6 +33,7 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
     base = f"/api/projects/{project_id}/material-exports"
     plan = client.get(f"{base}/plan", headers=headers)
     assert plan.status_code == 409
+    assert client.post(base, headers=headers).status_code == 409
     assert plan.json()["detail"] == "子项目「第二个分镜」还有2个子任务没有完成，请完成后再进行导出"
     assert client.post(f"/api/tasks/{task_id}/material-exports?project_batch=true", headers=headers).status_code == 409
     assert client.get(f"/api/tasks/{task_id}/material-exports", headers=headers).json() == []
@@ -51,7 +55,11 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
     asyncio.run(add_videos())
     assert client.get(f"{base}/plan", headers=headers).json() == {"taskIds": [task_id, second_task_id]}
     assert client.post(f"{base}/bundle", headers=headers).status_code == 409
-    child_exports = [client.post(f"/api/tasks/{task}/material-exports?project_batch=true", headers=headers).json()["id"] for task in [task_id, second_task_id]]
+    batch = client.post(base, headers=headers)
+    assert batch.status_code == 202
+    assert [item["taskId"] for item in batch.json()] == [task_id, second_task_id]
+    child_exports = [item["id"] for item in batch.json()]
+    assert [item["id"] for item in client.post(base, headers=headers).json()] == child_exports
 
     async def child_exports_ready():
         async with session_factory() as db:
@@ -94,3 +102,44 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
     assert asyncio.run(run_bundle())["archiveSize"] == 2048
     assert client.get(f"/api/material-exports/{bundle['id']}/download", headers=headers).json() == {"url": "https://download.example/bundle.zip"}
     assert sign.await_args.args[1].endswith("UTF-8''MV.zip")
+
+
+def test_worker_drains_one_project_before_claiming_the_next(monkeypatch):
+    monkeypatch.setattr(worker, "settings", replace(worker.settings, export_concurrency=5))
+
+    async def exercise():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr(worker, "session_factory", sessions)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(GenerationJobModel.__table__.create)
+            async with sessions() as db:
+                for project_id, count in (("first", 6), ("second", 30), ("third", 20)):
+                    for index in range(count):
+                        db.add(GenerationJobModel(id=f"{project_id}-{index:02d}", kind="export", project_id=project_id))
+                    await db.flush()
+                await db.commit()
+
+            initial = await _claim_batch(("export",), (), "first-worker", "", 2)
+            assert [job.project_id for job in initial] == ["first"] * 2
+            following = await _claim_batch(("export",), (), "second-worker", "", 5)
+            assert [job.project_id for job in following] == ["first"] * 3
+            assert not await _claim_batch(("export",), (), "second-worker", "", 5)
+
+            async with sessions() as db:
+                await db.execute(update(GenerationJobModel).where(GenerationJobModel.id.in_([job.id for job in initial + following])).values(status="succeeded"))
+                await db.commit()
+            tail = await _claim_batch(("export",), (), "second-worker", "", 5)
+            assert [job.project_id for job in tail] == ["first"]
+            assert not await _claim_batch(("export",), (), "first-worker", "", 5)
+
+            async with sessions() as db:
+                await db.execute(update(GenerationJobModel).where(GenerationJobModel.id == tail[0].id).values(status="failed"))
+                await db.commit()
+            next_project = await _claim_batch(("export",), (), "first-worker", "", 5)
+            assert [job.project_id for job in next_project] == ["second"] * 5
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

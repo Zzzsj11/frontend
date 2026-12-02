@@ -7,6 +7,7 @@ import logging
 import tempfile
 import uuid
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
@@ -110,7 +111,6 @@ from .storyboard_prompt import (
 )
 from .token_usage import add_llm_call_log, add_token_usage, normalize_usage
 from .usage_quota import consume_daily_quota, reserve_video_admission
-from .video_prompt_policy import append_shot_quality_requirements
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -852,14 +852,15 @@ async def create_random_general_storyboard(
     common_prompt_parts = [
         f"音乐属性：{music_path}。",
     ]
-    if payload.extra_requirement.strip():
-        common_prompt_parts.append(f"额外要求：{payload.extra_requirement.strip()}。")
+    extra_requirement = payload.extra_requirement.strip()
+    if extra_requirement:
+        sentence_end = "" if extra_requirement.endswith(("。", "！", "？", ".", "!", "?", "…")) else "。"
+        common_prompt_parts.append(f"额外要求：{extra_requirement}{sentence_end}")
     common_prompt = "".join(common_prompt_parts)
     empty_prompt = common_prompt + "【空镜】画面中不得出现人物、人影或可识别的人体主体；请自由设计环境、景物、光影与镜头运动。"
     # 随机通用分镜不在应用层预设人物身份、外貌或服装；视频模型仅依据用户输入
     # 自行生成内容。标记只用于让用户明确看到该镜没有代码拼装的人物设定。
-    character_prompt = append_shot_quality_requirements(common_prompt + "【随机生成】", shot_type="character")
-    empty_prompt = append_shot_quality_requirements(empty_prompt, shot_type="empty")
+    character_prompt = common_prompt + "【随机生成】"
     title_base = f"随机通用分镜-{utcnow().astimezone(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d-%H-%M-%S')}"
     config = {
         **payload.model_dump(mode="json"),
@@ -3317,7 +3318,7 @@ async def _run_material_export(export_id: str, job: Job) -> dict:
         export_progress_locks.pop(export_id, None)
 
 
-async def check_material_export_queue(db: AsyncSession, user_id: str) -> None:
+async def check_material_export_queue(db: AsyncSession, user_id: str, incoming: int = 1) -> None:
     waiting = (
         select(func.count())
         .select_from(MaterialExportModel)
@@ -3333,7 +3334,7 @@ async def check_material_export_queue(db: AsyncSession, user_id: str) -> None:
         waiting = waiting.join(GenerationJobModel, GenerationJobModel.id == MaterialExportModel.generation_job_id).where(
             GenerationJobModel.status == "queued", GenerationJobModel.deleted_at.is_(None)
         )
-    if await db.scalar(waiting) >= settings.export_per_user_queue_limit:
+    if await db.scalar(waiting) + incoming > max(settings.export_per_user_queue_limit, incoming):
         raise HTTPException(429, f"每个用户最多有 {settings.export_per_user_queue_limit} 个素材导出等待执行")
 
 
@@ -3491,26 +3492,47 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
     task = await owned_task(db, user.id, task_id)
     if project_batch:
         await project_export_inputs(db, user.id, task.project_id)
-    active_for_task = (
-        (
-            await db.execute(
-                select(MaterialExportModel).where(
-                    MaterialExportModel.user_id == user.id,
-                    MaterialExportModel.project_task_id == task.id,
-                    MaterialExportModel.export_kind == "materials",
-                    MaterialExportModel.status.in_(("queued", "running")),
-                    MaterialExportModel.deleted_at.is_(None),
-                )
+    return (await enqueue_material_exports(db, user.id, [task]))[0]
+
+
+@router.post("/projects/{project_id}/material-exports", status_code=202)
+async def create_project_material_exports(project_id: str, user: CurrentUser, db: AsyncSession = Db) -> list[dict]:
+    await db.scalar(select(UserModel).where(UserModel.id == user.id).with_for_update())
+    _, tasks = await project_export_inputs(db, user.id, project_id)
+    return await enqueue_material_exports(db, user.id, tasks)
+
+
+async def enqueue_material_exports(db: AsyncSession, user_id: str, tasks: list[ProjectTaskModel]) -> list[dict]:
+    active = {
+        item.project_task_id: item
+        for item in await db.scalars(
+            select(MaterialExportModel).where(
+                MaterialExportModel.user_id == user_id,
+                MaterialExportModel.project_task_id.in_([task.id for task in tasks]),
+                MaterialExportModel.export_kind == "materials",
+                MaterialExportModel.status.in_(("queued", "running")),
+                MaterialExportModel.deleted_at.is_(None),
             )
         )
-        .scalars()
-        .first()
-    )
-    if active_for_task:
-        return material_export_public(active_for_task)
-    await check_material_export_queue(db, user.id)
+    }
+    pending = [task for task in tasks if task.id not in active]
+    created = []
+    if pending:
+        await check_material_export_queue(db, user_id, len(pending))
+        enqueued_at = utcnow()
+        for task in pending:
+            export, job = await enqueue_material_export(db, user_id, task, enqueued_at)
+            active[task.id] = export
+            created.append(job)
+        await db.commit()
+    response = [material_export_public(active[task.id]) for task in tasks]
+    for job in created:
+        await jobs.dispatch(job, lambda item: _run_material_export(item.request["export_id"], item))
+    return response
+
+
+async def enqueue_material_export(db: AsyncSession, user_id: str, task: ProjectTaskModel, now: datetime) -> tuple[MaterialExportModel, Job]:
     # 清理同任务的历史已完成/已失败导出（每个子项目只保留最新一次）
-    now = utcnow()
     await db.execute(
         update(MaterialExportModel)
         .where(
@@ -3521,7 +3543,7 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
         )
         .values(deleted_at=now)
     )
-    export = MaterialExportModel(id=uid("export"), user_id=user.id, project_task_id=task.id, result_metadata={"downloadFilename": await material_filename(db, task, user.id)})
+    export = MaterialExportModel(id=uid("export"), user_id=user_id, project_task_id=task.id, result_metadata={"downloadFilename": await material_filename(db, task, user_id)})
     db.add(export)
     await db.flush()
     export_id = export.id
@@ -3529,15 +3551,13 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
         db,
         "export",
         {"export_id": export_id},
-        user_id=user.id,
+        user_id=user_id,
         project_id=task.project_id,
         project_task_id=task.id,
+        enqueued_at=now,
     )
     export.generation_job_id = job.id
-    await db.commit()
-    await jobs.dispatch(job, lambda item: _run_material_export(export_id, item))
-    await db.refresh(export)
-    return material_export_public(export)
+    return export, job
 
 
 @router.get("/tasks/{task_id}/material-exports")

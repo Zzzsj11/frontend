@@ -34,7 +34,6 @@ from .runninghub import submit_text_task as runninghub_submit_text_task
 from .runninghub import upload_media as runninghub_upload_media
 from .schemas import ImageGenerationCreate, VideoGenerationCreate
 from .storage import download_public_url, download_public_url_to_path, import_remote, import_remote_image, put_image_with_thumbnail, safe_key
-from .video_prompt_policy import compile_content_safety_retry_prompt
 
 
 class ProviderError(RuntimeError):
@@ -1216,57 +1215,6 @@ async def generate_video(request: VideoGenerationCreate, job: Job) -> dict[str, 
         )
     except ProviderError as exc:
         message = str(exc)
-        output_sensitive = isinstance(exc, ProviderModerationError) and exc.stage == "output"
-        allow_safety_retry = bool((job.request or {}).get("_allowContentSafetyRetry"))
-        safety_retry_attempted = bool((job.request or {}).get("_contentSafetyRetry"))
-        if allow_safety_retry and not safety_retry_attempted and output_sensitive:
-            retry_prompt = compile_content_safety_retry_prompt(
-                request.prompt,
-                shot_type=str((job.request or {}).get("_shotType") or "character"),
-                shot_index=int((job.request or {}).get("_shotIndex") or 0),
-            )
-            job.request = {
-                **(job.request or {}),
-                "_contentSafetyRetry": True,
-                "_contentSafetyRetryPrompt": retry_prompt,
-            }
-            await jobs.record_provider_attempt(
-                job,
-                stage="result_moderation",
-                outcome="content_safety_retrying",
-                detail=message,
-                provider_task_id=task_id,
-                increment=True,
-            )
-            retry_request = request.model_copy(update={"prompt": retry_prompt})
-            task_id, created, base, headers = await _submit_seedance_video(retry_request, job, retry_request.image_urls)
-            try:
-                data = await _poll_scheduled(
-                    f"{base}/v3/video/tasks/{task_id}",
-                    headers,
-                    job,
-                    timeout_seconds=_remaining_video_job_timeout(job),
-                    timeout_error="视频生成超过20分钟，已判定失败，请重新生成",
-                )
-                result = await _store_video_result(job, task_id, data, created)
-            except Exception as retry_exc:
-                await jobs.record_provider_attempt(
-                    job,
-                    stage="result_moderation",
-                    outcome="content_safety_retry_failed",
-                    detail=str(retry_exc),
-                    provider_task_id=task_id,
-                )
-                raise
-            await jobs.record_provider_attempt(
-                job,
-                stage="result_moderation",
-                outcome="content_safety_recovered",
-                provider_task_id=task_id,
-            )
-            result["contentSafetyRetry"] = True
-            result["contentSafetyRetryReason"] = "provider-output-moderation"
-            return result
         allow_fallback = bool((job.request or {}).get("_generalCharacterTextFallback"))
         real_person_blocked = "疑似包含真实人物" in message or bool(re.search(r"may contain real person", message, re.IGNORECASE))
         if not (allow_fallback and request.image_urls and real_person_blocked):

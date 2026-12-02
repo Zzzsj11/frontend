@@ -300,13 +300,14 @@ class JobManager:
         project_task_id: str | None = None,
         storyboard_line_id: str | None = None,
         text_model_selection: dict | None = None,
+        enqueued_at: datetime | None = None,
     ) -> Job:
         """Add a replayable job to the caller's transaction without dispatching it."""
         if kind in {"chat", "ass_outline", "general_outline", "ass_segment_retry", "storyboard_line", "prompt_optimization"}:
             from .generation_preferences import snapshot_text_selection
 
             request = {**request, "_textSelection": text_model_selection or await snapshot_text_selection(session, user_id, kind)}
-        now = time.time()
+        now = enqueued_at.timestamp() if enqueued_at else time.time()
         generation_origin, agent_name, agent_run_id = current_agent_attribution()
         job = Job(
             id=f"job-{uuid.uuid4().hex}",
@@ -322,6 +323,7 @@ class JobManager:
         session.add(
             GenerationJobModel(
                 id=job.id,
+                created_at=enqueued_at or datetime.fromtimestamp(now, timezone.utc),
                 kind=kind,
                 request=request,
                 user_id=user_id,

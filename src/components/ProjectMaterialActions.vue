@@ -35,23 +35,19 @@ async function run(action: 'export' | 'download') {
   const signal = AbortSignal.any([lifetime.signal, currentSession()])
   try {
     if (action === 'export') {
-      const { taskIds } = await api.planProjectMaterialExports(props.projectId, signal)
-      const exports = []
-      for (const taskId of taskIds) {
-        const item = await waitForQueue(
-          () => api.exportProjectChildMaterials(taskId, signal),
-          signal,
-        )
-        exports.push(item)
+      const exports = await waitForQueue(
+        () => api.exportProjectMaterials(props.projectId, signal),
+        signal,
+      )
+      for (const item of exports) {
         store._upsertMaterialExport(item)
-        if (store.activeTaskId === taskId) void store._watchMaterialExport(item)
-        status.value = `已提交 ${exports.length}/${taskIds.length}`
+        if (store.activeTaskId === item.taskId) void store._watchMaterialExport(item)
       }
       // 按顺序查询独立工单，保持轮询数量稳定，切换子项目也不会中断。
       for (const [index, item] of exports.entries()) {
         let latest = item
         while (!signal.aborted && ['queued', 'running'].includes(latest.status)) {
-          status.value = `正在导出 ${index + 1}/${taskIds.length}`
+          status.value = `正在导出 ${index + 1}/${exports.length}`
           await abortableSleep(3000, signal)
           signal.throwIfAborted()
           latest = await api.fetchMaterialExport(item.id, signal)
@@ -63,7 +59,7 @@ async function run(action: 'export' | 'download') {
           throw new Error(`子项目「${title}」导出失败：${latest.error || '请重试'}`)
         }
       }
-      status.value = `已导出 ${taskIds.length} 个子项目`
+      status.value = `已导出 ${exports.length} 个子项目`
     } else {
       let item = await waitForQueue(
         () => api.bundleProjectMaterials(props.projectId, signal),

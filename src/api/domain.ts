@@ -376,16 +376,9 @@ export const exportVideo = (taskId: string) =>
   apiRequest<MaterialExport>(`/tasks/${taskId}/video-exports`, { method: 'POST' })
 export const exportMaterials = (taskId: string) =>
   apiRequest<MaterialExport>(`/tasks/${taskId}/material-exports`, { method: 'POST' })
-export const planProjectMaterialExports = (projectId: string, signal: AbortSignal) =>
-  apiRequest<{ taskIds: string[] }>(
-    `/projects/${projectId}/material-exports/plan`,
-    { signal },
-    true,
-    [409],
-  )
-export const exportProjectChildMaterials = (taskId: string, signal: AbortSignal) =>
-  apiRequest<MaterialExport>(
-    `/tasks/${taskId}/material-exports?project_batch=true`,
+export const exportProjectMaterials = (projectId: string, signal: AbortSignal) =>
+  apiRequest<MaterialExport[]>(
+    `/projects/${projectId}/material-exports`,
     { method: 'POST', signal },
     true,
     [409, 429],
@@ -681,7 +674,7 @@ export async function generateShotVideo(
   duration: number
 }> {
   return mediaGen.generateShotVideo(
-    [scenePrompt, shotPrompt].filter(Boolean).join('。'),
+    shotPrompt || scenePrompt,
     referenceImageUrl,
     characterImageUrls,
     options ?? {

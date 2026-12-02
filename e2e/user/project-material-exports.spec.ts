@@ -42,23 +42,26 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
         },
       })
     }
-    if (path.endsWith('/plan')) {
-      return complete
-        ? route.fulfill({ json: { taskIds: ['one', 'two'] } })
-        : route.fulfill({
-            status: 409,
-            json: { detail: '子项目「分镜二」还有2个子任务没有完成，请完成后再进行导出' },
-          })
-    }
-    if (path.startsWith('/api/tasks/') && path.endsWith('/material-exports')) {
-      const taskId = path.split('/')[3]
-      if (taskId === 'two' && ++attempts === 1) {
+    if (path.startsWith('/api/projects/') && path.endsWith('/material-exports')) {
+      if (!complete) {
+        return route.fulfill({
+          status: 409,
+          json: { detail: '子项目「分镜二」还有2个子任务没有完成，请完成后再进行导出' },
+        })
+      }
+      if (++attempts === 1) {
         return route.fulfill({ status: 429, json: { detail: '队列已满' } })
       }
-      submitted.push(taskId)
+      const taskIds = ['one', 'two']
+      submitted.push(...taskIds)
       return route.fulfill({
         status: 202,
-        json: { id: taskId, taskId, status: 'ready', createdAt: '2026-10-09T00:00:00Z' },
+        json: taskIds.map((taskId) => ({
+          id: taskId,
+          taskId,
+          status: 'ready',
+          createdAt: '2026-10-09T00:00:00Z',
+        })),
       })
     }
     if (path.endsWith('/bundle')) {

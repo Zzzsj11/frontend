@@ -3,6 +3,7 @@ import {
   createStoryboardLine,
   dataUrlToBlob,
   fetchSongProjects,
+  generateShotVideo,
   uploadDataUrl,
 } from '../../src/api/domain'
 
@@ -97,5 +98,29 @@ describe('project sidebar pagination', () => {
       .mockResolvedValueOnce(page(projects))
     expect(await fetchSongProjects()).toEqual(projects)
     expect(fetch).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('video generation prompt', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each([
+    ['  原分镜视频提示词。\n', '  原分镜视频提示词。\n'],
+    ['', '场景提示词'],
+  ])('uses the selected prompt verbatim', async (shotPrompt, expected) => {
+    const response = (data: unknown) =>
+      new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } })
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response({ id: 'job-video', status: 'queued' }))
+      .mockResolvedValueOnce(
+        response({
+          id: 'job-video',
+          status: 'succeeded',
+          result: { videoUrl: '/media/videos/shot.mp4', duration: 5 },
+        }),
+      )
+    await generateShotVideo('场景提示词', shotPrompt, [], 0, 0)
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).prompt).toBe(expected)
   })
 })

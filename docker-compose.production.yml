@@ -78,7 +78,7 @@ services:
       resources:
         limits:
           cpus: '2.50'
-          memory: 768M
+          memory: 1536M
   worker-render:
     <<: *video-worker
     deploy:

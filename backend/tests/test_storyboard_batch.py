@@ -47,7 +47,7 @@ async def test_random_batch_is_replayable_and_matches_manual_submission(client, 
         assert {row.test_run_id for row in rows} == {client.headers["X-Test-Run-Id"]}
         original = rows[0].request["_originalSubmissionInput"]
         request_id = rows[0].request["request_id"]
-        assert all(row.request["_provider"] == "all-in-one" and row.request["_compiledPrompt"] for row in rows)
+        assert all(row.request["_provider"] == "all-in-one" and row.request["prompt"] == row.request["_originalSubmissionInput"]["prompt"] for row in rows)
         assert await db.scalar(select(func.count()).select_from(ProjectTaskModel).where(ProjectTaskModel.project_id == project)) == 2
     # The legacy request for an accepted line resolves to its original work order.
     replay_video = client.post("/api/generations/videos", json={**original, "request_id": request_id})

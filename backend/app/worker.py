@@ -86,9 +86,20 @@ async def _claim_batch(kinds, providers, worker_id, queue, free):
             await session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("mv:export:render", 0))))
         zip_slots = settings.export_concurrency
         if "export" in kinds:
-            zip_slots -= await session.scalar(select(func.count()).select_from(row).where(row.kind == "export", row.status == "running", row.deleted_at.is_(None)))
+            exports = [row.kind == "export", row.deleted_at.is_(None)]
+            running = row.status == "running"
+            zip_slots -= await session.scalar(select(func.count()).select_from(row).where(*exports, running))
             if zip_slots <= 0:
                 eligible.append(row.kind != "export")
+            else:
+                # Keep filling the active project's slots and drain its final wave before switching.
+                leader = (
+                    await session.execute(
+                        select(row.project_id).where(*exports, *scope, row.status.in_(("running", "queued"))).order_by(running.desc(), row.created_at, row.id).limit(1)
+                    )
+                ).first()
+                if leader:
+                    eligible.append((row.kind != "export") | row.project_id.is_not_distinct_from(leader.project_id))
         if "mv_export" in kinds:
             if await session.scalar(select(row.id).where(row.kind == "mv_export", row.status == "running", row.deleted_at.is_(None)).limit(1)):
                 eligible.append(row.kind != "mv_export")

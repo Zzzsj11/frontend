@@ -66,10 +66,11 @@ async def test_disabled_failover_keeps_primary_after_failures(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_wardrobe_is_compiled_without_paid_repair(client, monkeypatch):
+async def test_model_authored_wardrobe_is_preserved_without_repair(client, monkeypatch):
     import json
 
-    call = AsyncMock(return_value=json.dumps({"scenePrompt": "雪夜车站", "shotPrompt": "人物回头，镜头缓推", "digitalHumanIds": ["a"]}))
+    shot_prompt = "雪夜车站，角色A穿深蓝羽绒服、羊毛长裤与防滑短靴，人物回头，镜头缓推。"
+    call = AsyncMock(return_value=json.dumps({"scenePrompt": "雪夜车站", "shotPrompt": shot_prompt, "digitalHumanIds": ["a"]}))
 
     async def recorded(*args, **kwargs):
         kwargs["usage_records"].append({"requestId": "synthetic", "usage": {}})
@@ -82,7 +83,7 @@ async def test_wardrobe_is_compiled_without_paid_repair(client, monkeypatch):
         full_context={},
         allowed_humans=[{"id": "a", "name": "角色A"}],
     )
-    assert "角色A：深蓝羽绒服、羊毛长裤与防滑短靴" in result["shotPrompt"]
+    assert result["shotPrompt"] == shot_prompt
     call.assert_awaited_once()
 
 

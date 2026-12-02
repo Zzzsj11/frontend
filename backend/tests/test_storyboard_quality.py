@@ -36,34 +36,6 @@ from app.storyboard_prompt import (
     generate_ass_story_outline,
     generate_general_story_outline,
 )
-from app.video_prompt_policy import compile_content_safety_retry_prompt, compile_general_random_provider_prompt
-
-
-def test_general_random_provider_prompt_neutralizes_sensitive_category_labels() -> None:
-    source = "音乐属性：红歌 / 歌颂祖国。额外要求：适合国庆期间播放的。【随机生成】"
-
-    compiled, changed = compile_general_random_provider_prompt(source, shot_type="character", shot_index=1)
-
-    assert changed is True
-    assert all(term not in compiled for term in ("红歌", "歌颂祖国", "国庆"))
-    assert "现实政治人物" in compiled
-    assert "普通" in compiled
-
-
-def test_general_random_provider_prompt_keeps_unrelated_prompt_unchanged() -> None:
-    source = "雨夜车站里，一个青年安静等待，镜头缓慢推进。"
-
-    assert compile_general_random_provider_prompt(source, shot_type="character", shot_index=0) == (source, False)
-
-
-def test_content_safety_retry_prompt_is_stricter_and_rotates_visual_motif() -> None:
-    source = "音乐属性：红歌 / 歌颂祖国，适合国庆期间播放。"
-
-    retried = compile_content_safety_retry_prompt(source, shot_type="empty", shot_index=0)
-
-    assert all(term not in retried for term in ("红歌", "歌颂祖国", "国庆"))
-    assert "【合规重试】" in retried
-    assert "不得出现旗帜" in retried
 
 
 def make_outline(segments, empty_indexes=(), role_ids=("a",)):
@@ -766,7 +738,8 @@ def test_general_storyboard_leaves_cast_empty_when_optional_and_not_selected(cli
     assert result["storyboardConfig"]["cast_policy"] == "optional_random"
 
 
-def test_random_general_storyboard_skips_outline_and_builds_shot_type_prompts(client) -> None:
+@pytest.mark.parametrize("ending", ["", "。  "])
+def test_random_general_storyboard_skips_outline_and_builds_shot_type_prompts(client, ending: str) -> None:
     project = client.post("/api/projects", json={"name": "Random general"}).json()
     response = client.post(
         f"/api/projects/{project['id']}/storyboards/general/random",
@@ -780,7 +753,7 @@ def test_random_general_storyboard_skips_outline_and_builds_shot_type_prompts(cl
             "ratio": "16:9",
             "resolution": "480p",
             "video_model": "doubao-seedance-2.0-all-in-one",
-            "extra_requirement": "夏日公路旅行",
+            "extra_requirement": f"夏日公路旅行{ending}",
         },
     )
     assert response.status_code == 201
@@ -796,9 +769,9 @@ def test_random_general_storyboard_skips_outline_and_builds_shot_type_prompts(cl
     assert "生成规模" not in empty_prompt
     assert "16:9" not in empty_prompt
     assert "480p" not in empty_prompt
-    assert "夏日公路旅行" in empty_prompt
+    assert "额外要求：夏日公路旅行。【空镜】" in empty_prompt
     assert "不得出现人物" in empty_prompt
-    assert character_prompts == ["音乐属性：流行歌曲 / 通用积极 / 生活。额外要求：夏日公路旅行。【随机生成】\n人物表情自然不僵硬，视频整体画质类似实拍视频。"] * 2
+    assert character_prompts == ["音乐属性：流行歌曲 / 通用积极 / 生活。额外要求：夏日公路旅行。【随机生成】"] * 2
     assert all("【人物镜*" not in prompt and "【主角：" not in prompt for prompt in character_prompts)
     assert all("发型" not in prompt and "服装" not in prompt and "演员" not in prompt for prompt in character_prompts)
     character_lines = [line for line in result["lines"] if line["shotType"] == "character"]

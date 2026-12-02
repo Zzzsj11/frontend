@@ -863,7 +863,7 @@ async def test_seedance_create_stops_after_two_uncertain_attempts(monkeypatch) -
 
 
 @pytest.mark.asyncio
-async def test_general_random_seedance_retries_output_moderation_once(monkeypatch) -> None:
+async def test_general_random_seedance_keeps_output_moderation_failure(monkeypatch) -> None:
     from app import providers
     from app.jobs import Job
     from app.schemas import VideoGenerationCreate
@@ -900,14 +900,10 @@ async def test_general_random_seedance_retries_output_moderation_once(monkeypatc
         request={"_allowContentSafetyRetry": True, "_shotType": "character", "_shotIndex": 2},
     )
 
-    result = await providers.generate_video(request, job)
-
-    assert len(submitted) == 2
-    assert submitted[0] == request.prompt
-    assert "【合规重试】" in submitted[1]
-    assert result["contentSafetyRetry"] is True
-    assert result["providerTaskId"] == "provider-task-2"
-    assert job.attempt == 2
+    with pytest.raises(providers.ProviderModerationError):
+        await providers.generate_video(request, job)
+    assert submitted == [request.prompt]
+    assert job.attempt == 1
 
 
 @pytest.mark.asyncio
@@ -2253,12 +2249,7 @@ def test_video_generation_endpoint_uses_asset_avatar_url(client, monkeypatch) ->
             time.sleep(0.05)
         assert state["status"] == "succeeded"
         assert captured["image_urls"] == ["https://tos.test/video-human.jpg", "https://tos.test/scene.png"]
-        assert "人物身份参考硬约束" in str(captured["prompt"])
-        assert "五官、脸型、肤色和年龄感" in str(captured["prompt"])
-        assert "不得从头肩照推断或锁定全身身体比例" in str(captured["prompt"])
-        assert "纯白圆领T恤、中性灰背景" in str(captured["prompt"])
-        assert "历史身份卡中的浅灰棉质短裤" in str(captured["prompt"])
-        assert "绝对不得继承到剧情画面" in str(captured["prompt"])
+        assert captured["prompt"] == "test video"
 
         captured.clear()
         response = client.post(
@@ -3048,7 +3039,7 @@ def test_admin_sync_rejects_unavailable_source_before_query(client, monkeypatch,
 
 
 @pytest.mark.parametrize("model", ["doubao-seedance-2.0-all-in-one", "minimax-h3-all-in-one"])
-def test_video_submission_appends_quality_by_line_type_without_repeating(client, monkeypatch, model):
+def test_video_submission_preserves_the_prompt_for_each_line_type(client, monkeypatch, model):
     import time
 
     from app import main, video_metadata
@@ -3091,12 +3082,9 @@ def test_video_submission_appends_quality_by_line_type_without_repeating(client,
             assert state["status"] == "succeeded", state
             with sqlite3.connect(TEST_DB) as conn:
                 request = json.loads(conn.execute("SELECT request FROM generation_jobs WHERE id=?", (response.json()["id"],)).fetchone()[0])
-            if "_compiledPrompt" in request:
-                assert request["_compiledPrompt"] == request["prompt"]
-            assert request["prompt"].count("视频整体画质类似实拍视频") == 1
-            assert ("人物表情自然不僵硬" in request["prompt"]) == (line["shotType"] == "character")
-    assert len(captured) == 4
-    assert all(prompt.count("视频整体画质类似实拍视频") == 1 for prompt in captured)
+            assert request["prompt"] == prompt
+            assert "_compiledPrompt" not in request
+    assert captured == [prompt for line in task["lines"] for prompt in ("用户手动编辑的镜头", line["shotPrompt"])]
 
 
 @pytest.mark.parametrize(

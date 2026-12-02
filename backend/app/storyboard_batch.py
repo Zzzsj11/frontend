@@ -107,13 +107,13 @@ class StoryboardBatch:
 
 
 async def random_video_templates(db, user, payload, model, provider, durations, shot_types, prompts):
-    """Compile once per distinct position; copies below bind user-owned task and line IDs."""
+    """Prepare immutable requests before binding the user-owned task and line IDs."""
     probe = VideoGenerationCreate(model=model.code, ratio=payload.ratio, resolution=payload.resolution, prompt=prompts[shot_types[0]], duration=int(durations[0]))
     await apply_media_preference(db, user.id, "video", probe)
     if probe.model != model.code:
         raise HTTPException(409, "视频模型偏好已改变，请刷新后重新提交")
     templates = []
-    for index, (duration, shot_type) in enumerate(zip(durations, shot_types, strict=True)):
+    for duration, shot_type in zip(durations, shot_types, strict=True):
         item = probe.model_copy(update={"duration": int(duration), "prompt": prompts[shot_type]})
         validate_video_references(item, model.capabilities or {})
         if (model.capabilities or {}).get("h3Modes"):
@@ -127,9 +127,6 @@ async def random_video_templates(db, user, payload, model, provider, durations, 
                 original_input={**submitted, "channel": None},
                 submission_input=submitted,
                 identity_indices=set(),
-                storyboard_type="general_random",
-                shot_type=shot_type,
-                shot_index=index,
             )
         )
     return templates

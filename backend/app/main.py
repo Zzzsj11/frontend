@@ -96,7 +96,6 @@ from .task_video_model import lock_video_task
 from .task_video_model import router as task_video_model_router
 from .upload_validation import ALLOWED_UPLOAD_TYPES
 from .usage_quota import consume_daily_quota, reserve_video_admission
-from .video_prompt_policy import compile_identity_safe_video_prompt
 from .video_requests import compile_video_snapshot, generation_request_snapshot, validate_h3_mode_inputs, validate_video_references
 
 logger = logging.getLogger(__name__)
@@ -1028,11 +1027,6 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
             kling_image_inputs(payload, identity_reference=bool(identity_indices))
         except ProviderError as exc:
             raise HTTPException(422, str(exc)) from exc
-    if identity_indices:
-        wardrobe = dict((line.shot_options or {}).get("wardrobeByCharacter") or {}) if line else {}
-        task_config = dict(task.storyboard_config or {}) if task else {}
-        season = str(task_config.get("season") or ((task_config.get("songEmotion") or {}).get("seasons")) or "").strip()
-        payload.prompt = compile_identity_safe_video_prompt(payload.prompt, wardrobe, season=season)
     # 仅 Seedance 使用火山人物 asset:// 协议。HappyHorse/Wan/Kling 等英和模型
     # 仍须收到公网图片 URL，不能因为共用 provider.code 而误替换成私有资产链接。
     provider_protocol = str((model.capabilities or {}).get("providerProtocol") or "")
@@ -1045,9 +1039,6 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
         original_input=original_input,
         submission_input=submission_input,
         identity_indices=identity_indices,
-        storyboard_type=task.storyboard_type if task else None,
-        shot_type=line.shot_type if line else None,
-        shot_index=line.sort_order if line else 0,
         general_character_fallback=bool(
             task and task.storyboard_type == "general" and (task.storyboard_config or {}).get("cast_selection_mode") == "none" and line and line.shot_type == "character"
         ),

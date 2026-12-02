@@ -16,7 +16,7 @@ from .llm_failover import choose_model, record_failure, record_success
 from .llm_policy import LlmContentPolicyError, TemporaryLlmError, UncertainLlmError, check_provider_text, completion_options, is_transient_error, outline_contract, retry_delay
 from .media_constraints import normalize_video_duration
 from .prompts import get_prompt
-from .video_prompt_policy import CHARACTER_DIRECTION_RULE, append_shot_quality_requirements, relax_generated_character_direction
+from .video_prompt_policy import CHARACTER_DIRECTION_RULE, EXPRESSION_REQUIREMENT, LIVE_ACTION_REQUIREMENT
 
 PROMPT_VERSION = "storyboard-v7"
 SCHEMA_VERSION = "storyboard-line-v2"
@@ -803,20 +803,7 @@ def _validate(body: dict[str, Any], *, source: str, current: dict[str, Any], all
     ]
     if planned and wardrobe and missing_wardrobe:
         raise ValueError("人物镜 shotPrompt 必须逐字包含本镜 wardrobeByCharacter 的完整服装描写")
-    return {"scenePrompt": scene_prompt.strip(), "shotPrompt": shot_prompt.strip(), "digitalHumanIds": role_ids}
-
-
-def _compile_wardrobe(body: dict[str, Any], current: dict[str, Any], humans: list[dict[str, Any]]) -> dict[str, Any]:
-    """服装是已审批的大纲事实，由程序注入完整片段，避免让模型反复抄写。"""
-    if not isinstance(body.get("shotPrompt"), str) or not body["shotPrompt"].strip():
-        return body
-    planned = current.get("plannedDigitalHumanIds") or []
-    wardrobe = (current.get("outline") or {}).get("wardrobeByCharacter") or {}
-    names = {human["id"]: human.get("name") or human["id"] for human in humans}
-    fragments = [f"{names.get(human_id, human_id)}：{wardrobe[human_id]}" for human_id in planned if isinstance(wardrobe.get(human_id), str) and wardrobe[human_id].strip()]
-    if fragments:
-        return {**body, "shotPrompt": "【本镜服装，以此为准：" + "；".join(fragments) + "】" + body["shotPrompt"]}
-    return body
+    return {"scenePrompt": scene_prompt, "shotPrompt": shot_prompt, "digitalHumanIds": role_ids}
 
 
 async def _call(
@@ -944,7 +931,9 @@ async def generate_storyboard_line(*, source: str, current: dict[str, Any], full
     system = system_prompt.render(prompt_version=version_label, schema_version=SCHEMA_VERSION)
     requirements = requirements_prompt.render_json()
     if planned and (current.get("outline") or {}).get("wardrobeByCharacter"):
-        requirements.append("本镜服装由服务端从 wardrobeByCharacter 完整注入；shotPrompt 专注动作、表情与镜头，不另行设计或改写服装，禁止与大纲服装冲突。")
+        requirements.append("请在 shotPrompt 中完整写出本镜 wardrobeByCharacter 已指定的服装，禁止与大纲服装冲突。")
+    requirements.append("shotPrompt 需独立描述可见场景、人物与动作，包含 scenePrompt 中对视频关键的场景信息。")
+    requirements.append(f"shotPrompt 必须包含「{LIVE_ACTION_REQUIREMENT}」；人物镜还必须包含「{EXPRESSION_REQUIREMENT}」。")
     if CHARACTER_DIRECTION_RULE not in requirements:
         requirements.append(CHARACTER_DIRECTION_RULE)
     outline = current.get("outline") or {}
@@ -974,7 +963,7 @@ async def generate_storyboard_line(*, source: str, current: dict[str, Any], full
     except Exception as exc:
         raise StoryboardPromptError(str(exc), usage_records=usage_records) from exc
     try:
-        result = _validate(_compile_wardrobe(_extract_json(text), current, allowed_humans), source=source, current=current, allowed_humans=allowed_humans)
+        result = _validate(_extract_json(text), source=source, current=current, allowed_humans=allowed_humans)
     except ValueError as first_error:
         await log_background_error(
             path="/api/tasks/storyboard-lines/generate",
@@ -1013,21 +1002,9 @@ async def generate_storyboard_line(*, source: str, current: dict[str, Any], full
         except Exception as exc:
             raise StoryboardPromptError(str(exc), usage_records=usage_records) from exc
         try:
-            result = _validate(_compile_wardrobe(_extract_json(repaired), current, allowed_humans), source=source, current=current, allowed_humans=allowed_humans)
+            result = _validate(_extract_json(repaired), source=source, current=current, allowed_humans=allowed_humans)
         except Exception as exc:
             raise StoryboardPromptError(str(exc), usage_records=usage_records) from exc
-    if source == "general" and current.get("shotType") == "character":
-        composition = (current.get("outline") or {}).get("characterComposition") or {}
-        label = str(composition.get("label") or "人物镜").replace("单人", "主角1人").replace("双人", "主角2人")
-        protagonists = composition.get("protagonists") or []
-        if not protagonists:
-            protagonists = [str(item.get("identityDescription") or item.get("name") or "人物") for item in allowed_humans]
-        protagonist_text = "；".join(str(item) for item in protagonists if item) or "依据本镜人物设定"
-        body = re.sub(r"^(?:【人物镜[^】]*】)?(?:【主角：[^】]*】)?", "", result["shotPrompt"]).lstrip()
-        result["shotPrompt"] = f"【{label}】【主角：{protagonist_text}】{body}"
-    if current.get("shotType") == "character":
-        result["shotPrompt"] = relax_generated_character_direction(result["shotPrompt"], user_requirement=str(full_context.get("overallRequirement") or ""))
-    result["shotPrompt"] = append_shot_quality_requirements(result["shotPrompt"], shot_type=current.get("shotType", "empty"))
     return {**result, "usage": _sum_usage(usage_records), "usageRecords": usage_records, "requestId": usage_records[-1].get("requestId")}
 
 
