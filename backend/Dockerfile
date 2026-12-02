@@ -1,12 +1,17 @@
 ARG BACKEND_BASE_IMAGE=python:3.12-alpine3.24@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
-FROM ${BACKEND_BASE_IMAGE} AS streamzip-build
+FROM ${BACKEND_BASE_IMAGE} AS export-worker-build
 RUN sed -i 's|https://dl-cdn.alpinelinux.org/alpine|https://mirrors.cloud.tencent.com/alpine|' /etc/apk/repositories \
     && apk add --no-cache go
-COPY tools/streamzip/main.go /src/main.go
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /mv-streamzip /src/main.go
+WORKDIR /src
+ENV GOPROXY=https://goproxy.cn \
+    GOSUMDB="sum.golang.org https://goproxy.cn/sumdb/sum.golang.org"
+COPY tools/exportworker/go.mod tools/exportworker/go.sum ./
+RUN go mod download
+COPY tools/exportworker/*.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /mv-export-worker .
 
 FROM ${BACKEND_BASE_IMAGE}
-COPY --from=streamzip-build /mv-streamzip /usr/local/bin/mv-streamzip
+COPY --from=export-worker-build /mv-export-worker /usr/local/bin/mv-export-worker
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

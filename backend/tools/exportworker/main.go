@@ -1,0 +1,225 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	if err := loadSecrets(); err != nil {
+		return err
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		return err
+	}
+	opening, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	db, err := pgxpool.New(opening, databaseURL())
+	if err != nil {
+		return errors.New("invalid PostgreSQL configuration")
+	}
+	defer db.Close()
+	if len(os.Args) == 2 && os.Args[1] == "health" {
+		var healthy bool
+		stale, err := number("WORKER_STALE_SECONDS", 180, 60, 86400)
+		if err != nil {
+			return err
+		}
+		err = db.QueryRow(opening, `SELECT EXISTS(SELECT 1 FROM worker_instances WHERE hostname=$1 AND status='running' AND deleted_at IS NULL
+  AND kinds::jsonb @> '["export"]'::jsonb AND last_heartbeat_at>now()-make_interval(secs=>$2))`, host, stale).Scan(&healthy)
+		if err != nil || !healthy {
+			return errors.New("export worker heartbeat unavailable")
+		}
+		return nil
+	}
+	c, err := readConfig()
+	if err != nil {
+		return err
+	}
+	store, err := newStorage(c)
+	if err != nil {
+		return errors.New("unable to initialize OSS")
+	}
+	var suffix [8]byte
+	if _, err = rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	owner := fmt.Sprintf("worker-%s-%d-%s", host, os.Getpid(), hex.EncodeToString(suffix[:]))
+	r := repository{db: db, owner: owner, leaseSeconds: int(c.lease.Seconds())}
+	_, err = db.Exec(opening, `INSERT INTO worker_instances(id,hostname,pid,version,kinds,providers,status,active_job_count,started_at,last_heartbeat_at,created_at,updated_at)
+ VALUES($1,$2,$3,$4,'["export"]','[]','running',0,now(),now(),now(),now())`, owner, host, os.Getpid(), env("RELEASE_VERSION", "development"))
+	if err != nil {
+		return fmt.Errorf("register export worker: %w", err)
+	}
+	stop, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stopSignals()
+	return serve(stop, r, store, c)
+}
+
+func workerStatus(r repository, status string, active int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := r.db.Exec(ctx, `UPDATE worker_instances SET status=$2,active_job_count=$3,last_heartbeat_at=now(),updated_at=now(),
+ draining_at=CASE WHEN $2='draining' THEN coalesce(draining_at,now()) ELSE draining_at END,
+ stopped_at=CASE WHEN $2='stopped' THEN now() ELSE stopped_at END WHERE id=$1`, r.owner, status, active)
+	if err != nil {
+		log.Print("could not update export worker heartbeat")
+	}
+}
+
+func serve(stop context.Context, r repository, store storage, c config) error {
+	poll := time.NewTicker(750 * time.Millisecond)
+	defer poll.Stop()
+	heartbeat := time.NewTicker(5 * time.Second)
+	defer heartbeat.Stop()
+	recoverTick := time.NewTicker(15 * time.Second)
+	defer recoverTick.Stop()
+	done := make(chan struct{}, c.workers)
+	active := 0
+	recoverJobs := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := r.recover(ctx); err != nil {
+			log.Printf("export recovery: %v", err)
+		}
+	}
+	startJobs := func() {
+		if active >= c.workers {
+			return
+		}
+		ctx, cancel := context.WithTimeout(stop, 5*time.Second)
+		defer cancel()
+		batch, err := r.claim(ctx, c.slots, c.workers-active)
+		if err != nil {
+			if stop.Err() == nil {
+				log.Printf("claim exports: %v", err)
+			}
+			return
+		}
+		active += len(batch)
+		for _, j := range batch {
+			go func() { defer func() { done <- struct{}{} }(); execute(r, store, c, j) }()
+		}
+	}
+	recoverJobs()
+	startJobs()
+	for {
+		select {
+		case <-stop.Done():
+			workerStatus(r, "draining", active)
+			for active > 0 {
+				select {
+				case <-done:
+					active--
+				case <-heartbeat.C:
+					workerStatus(r, "draining", active)
+				}
+			}
+			workerStatus(r, "stopped", 0)
+			return nil
+		case <-done:
+			active--
+			startJobs()
+		case <-poll.C:
+			startJobs()
+		case <-heartbeat.C:
+			workerStatus(r, "running", active)
+		case <-recoverTick.C:
+			recoverJobs()
+		}
+	}
+}
+
+func execute(r repository, store storage, c config, j job) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() {
+		ticker := time.NewTicker(min(30*time.Second, c.lease/3))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				renewal, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := r.renew(renewal, j)
+				cancel()
+				if errors.Is(err, errLost) {
+					stop()
+					return
+				}
+				if err != nil && ctx.Err() == nil {
+					log.Printf("could not renew export %s", j.ID)
+				}
+			}
+		}
+	}()
+	archive, size, err := process(ctx, r, store, c, j)
+	failure := ""
+	if err != nil {
+		log.Printf("export %s: %v", j.ID, err)
+		failure = "素材导出失败，请重试"
+	}
+	finished, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := r.finish(finished, j, archive, size, failure); err != nil && !errors.Is(err, errLost) && ctx.Err() == nil {
+		log.Printf("could not publish export %s: %v", j.ID, err)
+	}
+}
+
+func process(ctx context.Context, r repository, store storage, c config, j job) (string, int64, error) {
+	for _, id := range []string{j.User, j.Task, j.Project, j.Export} {
+		if id == "" || strings.ContainsAny(id, "/\\%") || id == "." || id == ".." {
+			return "", 0, errors.New("invalid export identity")
+		}
+	}
+	m, err := r.manifest(ctx, j)
+	if err != nil {
+		return "", 0, err
+	}
+	if m.readyURL != "" {
+		return m.readyURL, m.readySize, nil
+	}
+	directory := "users/" + j.User + "/exports/" + j.Task
+	if m.bundle {
+		directory = "users/" + j.User + "/exports/projects/" + j.Project
+	}
+	var suffix [8]byte
+	if _, err = rand.Read(suffix[:]); err != nil {
+		return "", 0, err
+	}
+	key := fmt.Sprintf("%s/%s/%s-%d-%s.zip", c.prefix, directory, j.Export, j.Attempt, hex.EncodeToString(suffix[:]))
+	if err = r.progress(ctx, j, 5, 0, len(m.sources), 0, 0, "正在整理视频脚本与素材"); err != nil {
+		return "", 0, err
+	}
+	return store.buildArchive(ctx, key, m, c.limit, func(count int, bytes, size int64) error {
+		percent := 5 + 80*count/max(1, len(m.sources))
+		stage := fmt.Sprintf("正在打包并上传 %d/%d", count, len(m.sources))
+		if size > 0 {
+			percent, stage = 95, "正在确认素材包"
+		}
+		return r.progress(ctx, j, percent, count, len(m.sources), bytes, size, stage)
+	}, func(item source, size int64) error {
+		_, err := r.db.Exec(ctx, `UPDATE digital_humans SET avatar_file_size=$4,updated_at=now() WHERE id=$1 AND user_id=$2 AND avatar_url=$3
+   AND scope='private' AND deleted_at IS NULL AND avatar_file_size IS NULL`, item.ID, j.User, item.URL, size)
+		return err
+	})
+}

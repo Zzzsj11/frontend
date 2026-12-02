@@ -157,7 +157,10 @@ services:
   worker-export:
     extends: worker-media
     stop_grace_period: 30m
-    command: ['--kinds', 'export', '--concurrency', '${EXPORT_WORKER_CONCURRENCY:-5}']
+    entrypoint: ['/usr/local/bin/mv-export-worker']
+    command: []
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/mv-export-worker', 'health']
 
   worker-render:
     extends: worker-media

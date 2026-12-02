@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestPostgresExportLifecycle(t *testing.T) {
+	if os.Getenv("GO_EXPORT_WORKER_DISPOSABLE_DB") != "1" {
+		t.Skip("requires disposable PostgreSQL fixture")
+	}
+	ctx := context.Background()
+	db, err := pgxpool.New(ctx, databaseURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var name string
+	if err = db.QueryRow(ctx, "SELECT current_database()").Scan(&name); err != nil || name != "mv_local_proof" {
+		t.Fatalf("refusing non-disposable database: %v", err)
+	}
+	first := repository{db: db, owner: "first-worker", leaseSeconds: 60}
+	second := repository{db: db, owner: "second-worker", leaseSeconds: 60}
+	jobs, err := first.claim(ctx, 5, 5)
+	if err != nil || len(jobs) != 2 || jobs[0].Project != "go-project-a" || jobs[1].Project != "go-project-a" {
+		t.Fatalf("claim %v: %v", jobs, err)
+	}
+	if next, err := second.claim(ctx, 5, 5); err != nil || len(next) != 0 {
+		t.Fatalf("switched projects while first is active: %v %v", next, err)
+	}
+	j := jobs[0]
+	if j.Task != "go-task-a" {
+		j = jobs[1]
+	}
+	m, err := first.manifest(ctx, j)
+	if err != nil || len(m.sources) != 1 || m.sources[0].Name != "videos/01.mp4" || m.sources[0].Bytes != 1234 || !strings.Contains(m.markdown, "场景：") {
+		t.Fatalf("bad manifest: %+v %v", m, err)
+	}
+	bundle := jobs[0]
+	if bundle.ID == j.ID {
+		bundle = jobs[1]
+	}
+	bm, err := first.manifest(ctx, bundle)
+	if err != nil || !bm.bundle || len(bm.sources) != 1 || bm.sources[0].Name != "member.zip" {
+		t.Fatalf("bad bundle: %+v %v", bm, err)
+	}
+	if err = first.progress(ctx, j, 5, 1, 1, 1234, 0, "正在打包"); err != nil {
+		t.Fatal(err)
+	}
+	if err = second.finish(ctx, j, "https://failure.invalid", 1234, ""); !errors.Is(err, errLost) {
+		t.Fatalf("stale owner write: %v", err)
+	}
+	if err = first.renew(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	if err = first.finish(ctx, j, "https://some.example/asset.zip", 1234, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE generation_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1", bundle.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = second.recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	next, err := second.claim(ctx, 5, 5)
+	if err != nil || len(next) != 1 || next[0].ID != bundle.ID || next[0].Attempt != 2 {
+		t.Fatalf("replay %v %v", next, err)
+	}
+	if err = second.finish(ctx, next[0], "", 0, "test error"); err != nil {
+		t.Fatal(err)
+	}
+	next, err = first.claim(ctx, 5, 5)
+	if err != nil || len(next) != 1 || next[0].Project != "go-project-b" {
+		t.Fatalf("next project %v %v", next, err)
+	}
+	var jobStatus, exportStatus string
+	if err = db.QueryRow(ctx, `SELECT j.status,e.status FROM generation_jobs j JOIN material_exports e ON e.generation_job_id=j.id WHERE j.id=$1`, j.ID).Scan(&jobStatus, &exportStatus); err != nil || jobStatus != "succeeded" || exportStatus != "ready" {
+		t.Fatalf("unexpected publication: %s %s %v", jobStatus, exportStatus, err)
+	}
+}
