@@ -30,7 +30,7 @@ from .database import database_session, session_factory
 from .error_logging import redact_error_text
 from .export_space import ExportSpace
 from .export_state import locked_export
-from .generation_constraints import OUTLINE_STALE_SECONDS
+from .generation_constraints import OUTLINE_STALE_SECONDS, PROJECT_TASK_MAX_VIDEOS
 from .generation_timing import generation_elapsed_seconds
 from .image_download import sign_attachment_url
 from .image_model_policy import validate_image_selection
@@ -2418,6 +2418,9 @@ async def create_line(task_id: str, payload: StoryboardLineCreate, user: Current
 
     await lock_video_task(db, task_id)
     await db.refresh(task)
+    count = await db.scalar(select(func.count()).select_from(StoryboardLineModel).where(StoryboardLineModel.project_task_id == task_id, StoryboardLineModel.deleted_at.is_(None)))
+    if count >= PROJECT_TASK_MAX_VIDEOS:
+        raise HTTPException(409, f"每个子项目最多可创建 {PROJECT_TASK_MAX_VIDEOS} 条视频")
     if payload.source == "creative":
         if payload.shot_type != "creative" or not payload.original_prompt.strip() or not payload.optimized_prompt.strip():
             raise HTTPException(422, "创意分镜必须包含原始提示词和优化提示词")
@@ -2432,7 +2435,6 @@ async def create_line(task_id: str, payload: StoryboardLineCreate, user: Current
     visible = await visible_humans(db, user.id, payload.digital_human_ids)
     if len({item.id for item in visible}) != len(set(payload.digital_human_ids)):
         raise HTTPException(422, "包含不可用角色")
-    count = len((await db.execute(select(StoryboardLineModel.id).where(StoryboardLineModel.project_task_id == task_id, StoryboardLineModel.deleted_at.is_(None)))).all())
     data = payload.model_dump(exclude={"digital_human_ids"})
     if payload.source != "creative":
         data["shot_options"] = {**((task.storyboard_config or {}).get("videoModelDefaults") or {}), **data.get("shot_options", {})}

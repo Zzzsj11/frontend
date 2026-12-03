@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"errors"
@@ -21,6 +20,7 @@ import (
 )
 
 const partSize = 16 << 20
+const fixedPartBuffers = 8
 const sourceLimit = 500 << 20
 
 type storage struct {
@@ -163,34 +163,41 @@ type multipart struct {
 	total, limit int64
 }
 
+const maxMultipartParts = 10000
+const minMultipartPart = 100 << 10
+
 func (m *multipart) submit() error {
 	if len(m.pending) == 0 {
 		return nil
 	}
-	if len(m.parts) >= 10000 {
+	body := m.pending
+	m.pending = nil
+	return m.submitReader(bytes.NewReader(body), int64(len(body)), func() {
+		m.buffers <- body[:0]
+	})
+}
+
+func (m *multipart) submitReader(body io.Reader, size int64, release func()) error {
+	if len(m.parts) >= maxMultipartParts {
+		release()
 		return errors.New("too many OSS parts")
 	}
 	select {
 	case m.slots <- struct{}{}:
 	case <-m.ctx.Done():
+		release()
 		return context.Cause(m.ctx)
 	}
-	body := m.pending
-	m.pending = nil
 	number := len(m.parts) + 1
 	part := new(oss.UploadPart)
 	m.parts = append(m.parts, part)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		defer func() { m.buffers <- body[:0]; <-m.slots }()
-		uploaded, err := m.bucket.UploadPart(m.upload, bytes.NewReader(body), int64(len(body)), number, oss.WithContext(m.ctx))
-		if err != nil {
+		defer func() { release(); <-m.slots }()
+		uploaded, err := m.bucket.UploadPart(m.upload, body, size, number, oss.WithContext(m.ctx))
+		if err != nil || uploaded.ETag == "" {
 			m.cancel(fmt.Errorf("OSS part %d failed", number))
-			return
-		}
-		if uploaded.ETag == "" {
-			m.cancel(errors.New("OSS part missing ETag"))
 			return
 		}
 		*part = uploaded
@@ -210,7 +217,10 @@ func (m *multipart) Write(data []byte) (int, error) {
 		if m.pending == nil {
 			select {
 			case m.pending = <-m.buffers:
-			default:
+			case <-m.ctx.Done():
+				return written, context.Cause(m.ctx)
+			}
+			if m.pending == nil {
 				m.pending = make([]byte, 0, partSize)
 			}
 		}
@@ -231,106 +241,7 @@ func (m *multipart) Write(data []byte) (int, error) {
 type archiveProgress func(count int, bytes, size int64) error
 type sourceSize func(source, int64) error
 
-func (s storage) archive(ctx context.Context, key string, m manifest, limit int64, progress archiveProgress, saveSize sourceSize) (string, int64, error) {
-	upload, err := s.bucket.InitiateMultipartUpload(key, oss.ContentType("application/zip"), oss.WithContext(ctx))
-	if err != nil {
-		return "", 0, errors.New("OSS multipart initialization failed")
-	}
-	uploadCtx, cancel := context.WithCancelCause(ctx)
-	sink := &multipart{ctx: uploadCtx, cancel: cancel, bucket: s.bucket, upload: upload, limit: limit, slots: make(chan struct{}, 2), buffers: make(chan []byte, 3)}
-	done := false
-	defer func() {
-		cancel(nil)
-		sink.wg.Wait()
-		if !done {
-			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer stop()
-			_ = s.bucket.AbortMultipartUpload(upload, oss.WithContext(cleanup))
-		}
-	}()
-	archive := zip.NewWriter(sink)
-	buf := make([]byte, 1<<20)
-	var total int64
-	entryLimit := int64(sourceLimit)
-	if m.bundle {
-		entryLimit = limit
-	}
-	for i, item := range m.sources {
-		if !safeMember(item.Name) {
-			return "", 0, errors.New("invalid ZIP member name")
-		}
-		n, err := s.writeSource(uploadCtx, archive, item, entryLimit, buf)
-		if err != nil {
-			return "", 0, err
-		}
-		total += n
-		if item.Scope == "private" && item.Bytes == 0 {
-			if err = saveSize(item, n); err != nil {
-				return "", 0, err
-			}
-		}
-		if err = progress(i+1, total, 0); err != nil {
-			return "", 0, err
-		}
-	}
-	if !m.bundle {
-		file, err := archive.Create("prompts.md")
-		if err != nil {
-			return "", 0, err
-		}
-		if _, err = io.WriteString(file, m.markdown); err != nil {
-			return "", 0, err
-		}
-	}
-	if err = archive.Close(); err != nil {
-		return "", 0, err
-	}
-	if err = sink.submit(); err != nil {
-		return "", 0, err
-	}
-	sink.wg.Wait()
-	if err = context.Cause(uploadCtx); err != nil {
-		return "", 0, err
-	}
-	if err = progress(len(m.sources), total, sink.total); err != nil {
-		return "", 0, err
-	}
-	parts := make([]oss.UploadPart, len(sink.parts))
-	for i, p := range sink.parts {
-		parts[i] = *p
-	}
-	if _, err = s.bucket.CompleteMultipartUpload(upload, parts, oss.WithContext(uploadCtx)); err != nil {
-		return "", 0, errors.New("OSS multipart completion failed")
-	}
-	done = true
-	address := url.URL{Scheme: "https", Host: s.host, Path: "/" + key}
-	return address.String(), sink.total, nil
-}
-
 func safeMember(name string) bool {
 	return name != "" && name != "." && name != ".." && name == path.Clean(name) && !strings.HasPrefix(name, "/") &&
 		!strings.HasPrefix(name, "../") && !strings.ContainsAny(name, "\\:\x00")
-}
-
-func (s storage) writeSource(ctx context.Context, archive *zip.Writer, item source, limit int64, buf []byte) (int64, error) {
-	response, err := s.get(ctx, item.URL)
-	if err != nil {
-		return 0, err
-	}
-	defer response.Body.Close()
-	if response.ContentLength > limit {
-		return 0, errors.New("media exceeds size limit")
-	}
-	file, err := archive.CreateHeader(&zip.FileHeader{Name: item.Name, Method: zip.Store})
-	if err != nil {
-		return 0, err
-	}
-	n, err := io.CopyBuffer(file, io.LimitReader(response.Body, limit+1), buf)
-	if err != nil {
-		return 0, err
-	}
-	if n > limit || (response.ContentLength >= 0 && n != response.ContentLength) {
-		return 0, errors.New("invalid media length")
-	}
-	return n, nil
 }

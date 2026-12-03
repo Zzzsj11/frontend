@@ -63,11 +63,11 @@ func TestArchiveMultipart(t *testing.T) {
 	data := manifest{sources: []source{{URL: "https://source.example/video", Name: "videos/01.mp4"}}, markdown: "# storyboard"}
 	progress := func(int, int64, int64) error { return nil }
 	save := func(source, int64) error { return nil }
-	_, size, err := store.archive(context.Background(), "asset.zip", data, 2*partSize, progress, save)
+	_, size, err := store.buildArchive(context.Background(), "asset.zip", data, 2*partSize, progress, save)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !completed || aborted || len(uploaded) != 2 || len(uploaded[1]) != partSize {
+	if !completed || aborted || len(uploaded) != 2 || len(uploaded[1]) != len(payload)+50+len("videos/01.mp4") {
 		t.Fatalf("unexpected multipart state (%t, %t, %d)", completed, aborted, len(uploaded))
 	}
 	zipData := append(uploaded[1], uploaded[2]...)
@@ -86,7 +86,7 @@ func TestArchiveMultipart(t *testing.T) {
 			t.Fatalf("incorrect member %s: %v", name, err)
 		}
 	}
-	if _, _, err = store.archive(context.Background(), "asset.zip", data, 500, progress, save); err == nil || !aborted {
+	if _, _, err = store.buildArchive(context.Background(), "asset.zip", data, 500, progress, save); err == nil || !aborted {
 		t.Fatalf("limited archive should abort: %v", err)
 	}
 }

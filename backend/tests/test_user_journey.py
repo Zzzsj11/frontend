@@ -351,6 +351,44 @@ def test_user_journey_rejects_invalid_inputs(client) -> None:
     assert unsupported_image_model.status_code == 422
 
 
+def test_task_video_slots_stop_at_one_hundred(client) -> None:
+    from app.database import session_factory
+    from app.models import StoryboardLineModel
+
+    project_id = client.post("/api/projects", json={"name": "Video slot limit"}).json()["id"]
+    task_id = client.post(f"/api/projects/{project_id}/tasks", json={"title": "Limit"}).json()["id"]
+
+    async def seed_lines():
+        async with session_factory.begin() as db:
+            db.add_all([StoryboardLineModel(id=f"{task_id}-limit-{i}", project_task_id=task_id, sort_order=i) for i in range(99)])
+
+    asyncio.run(seed_lines())
+    endpoint = f"/api/tasks/{task_id}/storyboard/lines"
+    last = client.post(endpoint, json={"source": "manual"})
+    assert last.status_code == 201, last.text
+    for source in ("manual", "creative"):
+        blocked = client.post(endpoint, json={"source": source})
+        assert blocked.status_code == 409
+        assert "100 条视频" in blocked.json()["detail"]
+    assert client.delete(f"/api/storyboard-lines/{last.json()['id']}").status_code == 200
+    assert client.post(endpoint, json={"source": "manual"}).status_code == 201
+
+
+def test_ass_import_rejects_overlong_storyboard_before_storage(client, monkeypatch) -> None:
+    from app import main
+
+    project_id = client.post("/api/projects", json={"name": "ASS video slot limit"}).json()["id"]
+    monkeypatch.setattr(main, "group_cues", lambda _: [{}] * 101)
+    monkeypatch.setattr(main, "get_storage", lambda: (_ for _ in ()).throw(AssertionError("unexpected upload")))
+    response = client.post(
+        "/api/storyboards/ass",
+        data={"project_id": project_id, "song_id": "10012204", "digital_human_ids": "[]"},
+        files={"ass_file": ("10012204-limit.ass", ASS_CONTENT, "text/plain")},
+    )
+    assert response.status_code == 422
+    assert "将创建 101 条视频" in response.json()["detail"]
+
+
 def test_ass_storyboard_generates_each_lyric_and_long_gap_with_full_context(client, monkeypatch) -> None:
     from app import domain, main
 

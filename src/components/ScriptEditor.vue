@@ -21,12 +21,14 @@ import {
   videoModelCapabilities,
 } from '../generationModels'
 import { estimateVideoBatchCost, estimateVideoBatchCostByProvider } from '../utils/videoBatchCost'
+import { PROJECT_TASK_MAX_VIDEOS } from '../generationConstraints'
 
 const store = useProjectStore()
 const auth = useAuthStore()
 const lineListRef = ref<HTMLDivElement>()
 const checkingBatchCost = ref(false)
 const addingSingleVideo = ref(false)
+const videoLimitReached = computed(() => store.lines.length >= PROJECT_TASK_MAX_VIDEOS)
 
 const afterBrowserLayout = () =>
   new Promise<void>((resolve) => {
@@ -440,16 +442,19 @@ const confirmBatchGenerate = async () => {
     <footer class="editor-footer">
       <button
         class="btn-add"
-        :disabled="!store.activeTaskId || addingSingleVideo"
+        :disabled="!store.activeTaskId || addingSingleVideo || videoLimitReached"
         @click="addSingleVideo"
       >
         <AppIcon name="plus" :size="14" />
         单个视频
       </button>
-      <button class="btn-add" @click="store.openCreative()">
+      <button class="btn-add" :disabled="videoLimitReached" @click="store.openCreative()">
         <AppIcon name="sparkles" :size="14" />
         创意视频
       </button>
+      <span v-if="videoLimitReached" class="video-limit-tip" role="status">
+        每个子项目最多可创建 {{ PROJECT_TASK_MAX_VIDEOS }} 条视频
+      </span>
     </footer>
 
     <!-- 弹层懒挂载（P3d）：关闭时不保留组件实例/watchers；打开时的初始化由各弹窗 immediate watch 完成 -->
@@ -643,6 +648,7 @@ const confirmBatchGenerate = async () => {
 .editor-footer {
   display: flex;
   justify-content: center;
+  align-items: center;
   gap: 10px;
   padding-top: 14px;
 }
@@ -661,8 +667,16 @@ const confirmBatchGenerate = async () => {
     border-color 0.15s,
     color 0.15s;
 }
-.btn-add:hover {
+.btn-add:hover:not(:disabled) {
   border-color: var(--primary);
   color: var(--primary);
+}
+.btn-add:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.video-limit-tip {
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
 }
 </style>

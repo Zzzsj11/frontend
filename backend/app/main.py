@@ -53,6 +53,7 @@ from .database import close_database, database_ok, database_session, init_databa
 from .domain import owned_line, owned_project, owned_task, project_audio_json, uid, visible_humans
 from .domain import router as domain_router
 from .error_logging import expire_client_errors, record_api_error, request_payload
+from .generation_constraints import PROJECT_TASK_MAX_VIDEOS
 from .generation_preferences import router as generation_preferences_router
 from .image_download import router as image_download_router
 from .image_model_policy import validate_image_selection
@@ -507,6 +508,8 @@ async def create_ass_storyboard(
         segments = group_cues(cues)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if len(segments) > PROJECT_TASK_MAX_VIDEOS:
+        raise HTTPException(422, f"ASS 分镜将创建 {len(segments)} 条视频，每个子项目最多可创建 {PROJECT_TASK_MAX_VIDEOS} 条视频")
     ass_url = await get_storage().put_bytes(safe_key(f"users/{user.id}/ass", ass_file.filename), content, ass_file.content_type)
     project_audio: ProjectAudioAssetModel | None = None
     if audio_file and audio_file.filename:
