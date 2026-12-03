@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 )
@@ -21,6 +22,16 @@ func TestArchiveMultipart(t *testing.T) {
 	var mu sync.Mutex
 	uploaded := map[int][]byte{}
 	var completed, aborted bool
+	reads := 0
+	partialRead := make(chan struct{}, 1)
+	firstPartConfirmed := make(chan struct{}, 1)
+	waitForProgress := func(event <-chan struct{}, stage string) {
+		select {
+		case <-event:
+		case <-time.After(5 * time.Second):
+			t.Errorf("no progress reported during %s", stage)
+		}
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -30,11 +41,24 @@ func TestArchiveMultipart(t *testing.T) {
 		switch {
 		case r.Method == "GET":
 			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-			_, _ = w.Write(payload)
+			reads++
+			if reads == 1 {
+				half := len(payload) / 2
+				_, _ = w.Write(payload[:half])
+				w.(http.Flusher).Flush()
+				waitForProgress(partialRead, "a partially read video")
+				_, _ = w.Write(payload[half:])
+			}
 		case r.URL.Query().Has("uploads"):
 			fmt.Fprint(w, "<InitiateMultipartUploadResult><Bucket>exports</Bucket><Key>asset.zip</Key><UploadId>upload</UploadId></InitiateMultipartUploadResult>")
 		case r.Method == "PUT":
 			part, _ := strconv.Atoi(r.URL.Query().Get("partNumber"))
+			if part == 2 {
+				// Let the first part finish while this part waits.
+				mu.Unlock()
+				waitForProgress(firstPartConfirmed, "a partially uploaded ZIP")
+				mu.Lock()
+			}
 			uploaded[part], _ = io.ReadAll(r.Body)
 			w.Header().Set("ETag", fmt.Sprintf("\"part-%d\"", part))
 		case r.Method == "POST":
@@ -61,7 +85,27 @@ func TestArchiveMultipart(t *testing.T) {
 		return http.DefaultTransport.RoundTrip(r)
 	})}, host: "output.example"}
 	data := manifest{sources: []source{{URL: "https://source.example/video", Name: "videos/01.mp4"}}, markdown: "# storyboard"}
-	progress := func(int, int64, int64) error { return nil }
+	progress := func(state archiveSnapshot) error {
+		switch {
+		case state.count == 0 && state.read > 0:
+			if percent, _ := state.display(1); state.expected != int64(len(payload)) || percent <= 5 || percent >= 65 {
+				t.Errorf("invalid partial read progress: %+v, percent %d", state, percent)
+			}
+			select {
+			case partialRead <- struct{}{}:
+			default:
+			}
+		case state.uploaded > 0 && state.archiveSize == 0:
+			if percent, _ := state.display(1); percent <= 65 || percent >= 95 {
+				t.Errorf("invalid partial upload progress: %+v, percent %d", state, percent)
+			}
+			select {
+			case firstPartConfirmed <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}
 	save := func(source, int64) error { return nil }
 	_, size, err := store.buildArchive(context.Background(), "asset.zip", data, 2*partSize, progress, save)
 	if err != nil {

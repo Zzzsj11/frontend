@@ -161,6 +161,7 @@ type multipart struct {
 	buffers      chan []byte
 	wg           sync.WaitGroup
 	total, limit int64
+	progress     *transferProgress
 }
 
 const maxMultipartParts = 10000
@@ -201,6 +202,8 @@ func (m *multipart) submitReader(body io.Reader, size int64, release func()) err
 			return
 		}
 		*part = uploaded
+		m.progress.uploaded.Add(size)
+		m.progress.signal()
 	}()
 	return nil
 }
@@ -238,7 +241,6 @@ func (m *multipart) Write(data []byte) (int, error) {
 	return written, nil
 }
 
-type archiveProgress func(count int, bytes, size int64) error
 type sourceSize func(source, int64) error
 
 func safeMember(name string) bool {

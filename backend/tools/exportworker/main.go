@@ -211,13 +211,9 @@ func process(ctx context.Context, r repository, store storage, c config, j job) 
 	if err = r.progress(ctx, j, 5, 0, len(m.sources), 0, 0, "正在整理视频脚本与素材"); err != nil {
 		return "", 0, err
 	}
-	return store.buildArchive(ctx, key, m, c.limit, func(count int, bytes, size int64) error {
-		percent := 5 + 80*count/max(1, len(m.sources))
-		stage := fmt.Sprintf("已读取素材 %d/%d，正在打包并上传", count, len(m.sources))
-		if size > 0 {
-			percent, stage = 95, "正在确认素材包"
-		}
-		return r.progress(ctx, j, percent, count, len(m.sources), bytes, size, stage)
+	return store.buildArchive(ctx, key, m, c.limit, func(snapshot archiveSnapshot) error {
+		percent, stage := snapshot.display(len(m.sources))
+		return r.progress(ctx, j, percent, snapshot.count, len(m.sources), snapshot.read, snapshot.archiveSize, stage)
 	}, func(item source, size int64) error {
 		_, err := r.db.Exec(ctx, `UPDATE digital_humans SET avatar_file_size=$4,updated_at=now() WHERE id=$1 AND user_id=$2 AND avatar_url=$3
    AND scope='private' AND deleted_at IS NULL AND avatar_file_size IS NULL`, item.ID, j.User, item.URL, size)

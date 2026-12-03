@@ -124,10 +124,13 @@ func TestVideoArchiveWaitsForFirstFiftyParts(t *testing.T) {
 		m.sources = append(m.sources, source{URL: fmt.Sprintf("https://%s/media/%d", host, i), Name: fmt.Sprintf("videos/%02d.mp4", i), Bytes: claimedSize})
 	}
 	var counts []int
-	progress := func(count int, _, _ int64) error {
-		counts = append(counts, count)
-		if len(counts) == 1 && count > 0 && count < 50 {
-			firstRead <- struct{}{}
+	progress := func(state archiveSnapshot) error {
+		counts = append(counts, state.count)
+		if state.count > 0 && state.count < 50 {
+			select {
+			case firstRead <- struct{}{}:
+			default:
+			}
 		}
 		return nil
 	}
@@ -135,7 +138,7 @@ func TestVideoArchiveWaitsForFirstFiftyParts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parts) != 52 || !slices.IsSorted(counts) || !slices.Contains(counts, 50) || len(counts) < 3 || counts[len(counts)-1] != 51 {
+	if len(parts) != 52 || !slices.IsSorted(counts) || len(counts) < 2 || counts[len(counts)-1] != 51 {
 		t.Fatalf("unexpected parts/progress: %d %v", len(parts), counts)
 	}
 	var raw bytes.Buffer

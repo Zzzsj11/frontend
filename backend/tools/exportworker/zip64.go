@@ -156,11 +156,15 @@ func (b *entryBody) rewind() (int64, error) {
 type downloadBudget struct {
 	limit    int64
 	received atomic.Int64
+	progress *transferProgress
 }
 
 func (b *downloadBudget) Write(p []byte) (int, error) {
 	if b.received.Add(int64(len(p))) > b.limit {
 		return 0, errors.New("media exceeds archive size limit")
+	}
+	if b.progress != nil {
+		b.progress.signal()
 	}
 	return len(p), nil
 }
@@ -186,9 +190,13 @@ func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir
 			body.close()
 		}
 	}()
+	initial := item.estimatedLength(limit)
 	estimate := response.ContentLength
 	if estimate < 0 {
-		estimate = item.Bytes
+		estimate = initial
+	}
+	if budget.progress != nil && estimate >= 0 {
+		budget.progress.updateLength(initial, estimate)
 	}
 	if estimate > 0 && estimate <= limit && memory.TryAcquire(estimate) {
 		body.reserved = estimate
@@ -204,6 +212,9 @@ func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir
 	}
 	if _, err = body.rewind(); err != nil {
 		return preparedEntry{err: err}
+	}
+	if budget.progress != nil {
+		budget.progress.updateLength(estimate, n)
 	}
 	return preparedEntry{zipEntry: zipEntry{name: item.Name, checksum: checksum.Sum32(), size: n, compressed: n}, body: body}
 }
@@ -257,7 +268,19 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	for range fixedPartBuffers {
 		buffers <- nil // Reserve a slot now and allocate its buffer on first use.
 	}
-	sink := &multipart{ctx: uploadCtx, cancel: cancel, bucket: s.bucket, upload: upload, limit: limit, slots: make(chan struct{}, sourcesPerGroup), buffers: buffers}
+	sourceCap := min(int64(sourceLimit), limit)
+	if m.bundle {
+		sourceCap = limit
+	}
+	tracker := &transferProgress{changed: make(chan struct{}, 1)}
+	for _, item := range m.sources {
+		if estimate := item.estimatedLength(sourceCap); estimate >= 0 {
+			tracker.expected.Add(estimate)
+		} else {
+			tracker.unknown.Add(1)
+		}
+	}
+	sink := &multipart{progress: tracker, ctx: uploadCtx, cancel: cancel, bucket: s.bucket, upload: upload, limit: limit, slots: make(chan struct{}, sourcesPerGroup), buffers: buffers}
 	done := false
 	defer func() {
 		cancel(nil)
@@ -269,24 +292,25 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		}
 	}()
 	memory := semaphore.NewWeighted(entryMemoryLimit)
-	budget := &downloadBudget{limit: limit}
-	sourceCap := min(int64(sourceLimit), limit)
-	if m.bundle {
-		sourceCap = limit
+	budget := &downloadBudget{limit: limit, progress: tracker}
+	reportCtx, stopReports := context.WithCancel(uploadCtx)
+	reportDone := make(chan struct{})
+	go func() {
+		defer close(reportDone)
+		tracker.report(reportCtx, cancel, budget, progress)
+	}()
+	stopAndWait := func() {
+		stopReports()
+		<-reportDone
 	}
+	defer stopAndWait()
 	// Keep room for any fixed-size parts as well as entry-aligned parts.
 	direct := (limit+partSize-1)/partSize+int64(len(m.sources))+1 <= maxMultipartParts
 	entries := make([]zipEntry, 0, len(m.sources)+1)
-	var totalBytes int64
-	var readCount atomic.Int64
-	var readBytes atomic.Int64
-	var lastReport time.Time
 	for first := 0; first < len(m.sources); first += sourcesPerGroup {
 		last := min(first+sourcesPerGroup, len(m.sources))
 		groupErr := func() error {
 			pending := make([]chan preparedEntry, last-first)
-			read := make(chan struct{}, 1)
-			var reportDue <-chan time.Time
 			for n, item := range m.sources[first:last] {
 				pending[n] = make(chan preparedEntry, 1)
 				go func(out chan preparedEntry) {
@@ -294,12 +318,8 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 					if entry.err != nil {
 						cancel(entry.err)
 					} else {
-						readBytes.Add(entry.size)
-						readCount.Add(1)
-						select {
-						case read <- struct{}{}:
-						default:
-						}
+						tracker.count.Add(1)
+						tracker.signal()
 					}
 					out <- entry
 				}(pending[n])
@@ -314,28 +334,7 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 				}
 			}()
 			for n, out := range pending {
-				var prepared preparedEntry
-			waitForEntry:
-				for {
-					select {
-					case prepared = <-out:
-						break waitForEntry
-					case <-read:
-						if reportDue == nil {
-							reportDue = time.After(max(0, 250*time.Millisecond-time.Since(lastReport)))
-						}
-					case <-reportDue:
-						reportDue = nil
-						if uploadCtx.Err() != nil {
-							continue
-						}
-						if err := progress(int(readCount.Load()), readBytes.Load(), 0); err != nil {
-							cancel(err)
-							return err
-						}
-						lastReport = time.Now()
-					}
-				}
+				prepared := <-out
 				pending[n] = nil
 				if err := context.Cause(uploadCtx); err != nil {
 					if prepared.body != nil {
@@ -350,7 +349,6 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 					return err
 				}
 				entries = append(entries, entry)
-				totalBytes += entry.size
 				if item.Scope == "private" && item.Bytes == 0 {
 					if err = saveSize(item, entry.size); err != nil {
 						cancel(err)
@@ -358,11 +356,6 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 					}
 				}
 			}
-			if err := progress(last, totalBytes, 0); err != nil {
-				cancel(err)
-				return err
-			}
-			lastReport = time.Now()
 			sink.wg.Wait()
 			return context.Cause(uploadCtx)
 		}()
@@ -409,14 +402,16 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	if _, err = sink.Write(zip64End(uint64(len(entries)), uint64(sink.total-offset), uint64(offset))); err != nil {
 		return "", 0, err
 	}
+	tracker.zipBytes.Store(sink.total)
 	if err = sink.submit(); err != nil {
 		return "", 0, err
 	}
 	sink.wg.Wait()
+	stopAndWait()
 	if err = context.Cause(uploadCtx); err != nil {
 		return "", 0, err
 	}
-	if err = progress(len(m.sources), totalBytes, sink.total); err != nil {
+	if err = progress(archiveSnapshot{count: len(m.sources), read: budget.received.Load(), uploaded: sink.total, archiveSize: sink.total}); err != nil {
 		return "", 0, err
 	}
 	parts := make([]oss.UploadPart, len(sink.parts))
