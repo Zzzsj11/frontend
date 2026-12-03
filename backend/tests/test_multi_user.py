@@ -486,7 +486,7 @@ def _set_export_status(export_id: str, status: str) -> None:
         connection.close()
 
 
-def test_material_export_supersedes_finished_history(client, monkeypatch) -> None:
+def test_material_export_keeps_previous_ready_until_replaced(client, monkeypatch) -> None:
     import sqlite3
     from dataclasses import replace
 
@@ -513,13 +513,13 @@ def test_material_export_supersedes_finished_history(client, monkeypatch) -> Non
         assert again.status_code == 202
         assert again.json()["id"] == first.json()["id"]
 
-        # first 进入终态后再次导出：产生新记录，旧的 ready 记录被软删（每个子项目只留最新一次）
+        # 新一轮导出进行中，继续保留上一份成功的记录。
         _set_export_status(first.json()["id"], "ready")
         second = client.post(f"/api/tasks/{task['id']}/material-exports", headers=headers)
         assert second.status_code == 202
         assert second.json()["id"] != first.json()["id"]
         listed = client.get(f"/api/tasks/{task['id']}/material-exports", headers=headers).json()
-        assert [item["id"] for item in listed] == [second.json()["id"]]
+        assert [item["id"] for item in listed] == [second.json()["id"], first.json()["id"]]
 
         # failed 同样会被清理；其它任务的导出不受牵连
         _set_export_status(second.json()["id"], "failed")
@@ -529,7 +529,7 @@ def test_material_export_supersedes_finished_history(client, monkeypatch) -> Non
         third = client.post(f"/api/tasks/{task['id']}/material-exports", headers=headers)
         assert third.status_code == 202
         listed = client.get(f"/api/tasks/{task['id']}/material-exports", headers=headers).json()
-        assert [item["id"] for item in listed] == [third.json()["id"]]
+        assert [item["id"] for item in listed] == [third.json()["id"], first.json()["id"]]
         assert client.get(f"/api/material-exports/{foreign.json()['id']}", headers=headers).status_code == 200
 
         # 用户级并发上限：存在进行中导出时，对另一个任务发起导出返回 429

@@ -8,16 +8,31 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   let attempts = 0
   let activeExports = false
   let firstReady = false
+  let cancelBatch = false
+  let bundleStatus = 'ready'
   const exportStatuses = () =>
     ['one', 'two'].map((taskId) => ({
       id: taskId,
       taskId,
-      status: taskId === 'two' || firstReady ? 'ready' : 'running',
+      status:
+        taskId === 'two' ? 'ready' : cancelBatch ? 'cancelled' : firstReady ? 'ready' : 'running',
+      metadata: { projectBatchId: 'batch-test' },
       createdAt: '2026-10-09T00:00:00Z',
     }))
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname
     if (!path.startsWith('/api/')) return route.continue()
+    if (path.endsWith('/batch-test/cancel')) {
+      cancelBatch = true
+      return route.fulfill({ json: exportStatuses() })
+    }
+    if (path.endsWith('/bundle-test/cancel')) {
+      bundleStatus = 'cancelled'
+      return route.fulfill({ json: [{ id: 'bundle', status: bundleStatus }] })
+    }
+    if (path === '/api/material-exports/bundle') {
+      return route.fulfill({ json: { id: 'bundle', status: bundleStatus, progress: 18 } })
+    }
     if (path === '/api/projects') {
       return route.fulfill({
         json: [
@@ -76,7 +91,12 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
     if (path.endsWith('/bundle')) {
       return route.fulfill({
         status: 202,
-        json: { id: 'bundle', status: 'ready', metadata: { downloadFilename: '追梦.zip' } },
+        json: {
+          id: 'bundle',
+          status: bundleStatus,
+          progress: 18,
+          metadata: { downloadFilename: '追梦.zip', projectBatchId: 'bundle-test' },
+        },
       })
     }
     if (path.endsWith('/bundle/download')) {
@@ -136,4 +156,17 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   const download = page.waitForEvent('download')
   await page.getByRole('button', { name: '下载全部' }).click()
   expect((await download).suggestedFilename()).toBe('追梦.zip')
+
+  bundleStatus = 'running'
+  await page.getByRole('button', { name: '下载全部' }).click()
+  await expect(page.getByRole('status')).toHaveText('正在打包 18%')
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  await expect(page.getByRole('status')).toHaveText('已取消')
+
+  firstReady = false
+  await page.getByRole('button', { name: '导出全部' }).click()
+  await expect(page.getByRole('status')).toHaveText('正在导出 1/2')
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  await expect(page.getByRole('status')).toHaveText('已取消，保留 1 个已导出子项目')
+  await expect(page.getByRole('button', { name: '导出全部' })).toBeEnabled()
 })

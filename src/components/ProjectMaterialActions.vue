@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import * as api from '../api/domain'
 import { currentSession } from '../api/client'
 import type { MaterialExport } from '../types'
@@ -14,17 +14,71 @@ const store = useProjectStore()
 const lifetime = new AbortController()
 const busy = ref(false)
 const status = ref('')
+const batchId = ref('')
+const waitingForQueue = ref(false)
+const submitting = ref(false)
+const cancelling = ref(false)
+const cancellationConfirmed = ref(false)
+let operation: AbortController | undefined
+let cancellationRequest: Promise<void> | undefined
 
-const isActive = (item: MaterialExport) => ['queued', 'running'].includes(item.status)
+const isActive = (item: MaterialExport) => ['queued', 'running', 'cancelling'].includes(item.status)
+const canCancel = computed(
+  () => busy.value && (submitting.value || waitingForQueue.value || !!batchId.value),
+)
+
+function updateChildren(items: MaterialExport[]) {
+  for (const item of items) {
+    if (item.kind !== 'project_materials') store._upsertMaterialExport(item)
+  }
+}
+
+async function requestCancellation() {
+  if (!operation || !batchId.value) return
+  const signal = AbortSignal.any([lifetime.signal, currentSession(), operation.signal])
+  cancellationRequest = api
+    .cancelProjectMaterialExports(props.projectId, batchId.value, signal)
+    .then((items) => {
+      updateChildren(items)
+      cancellationConfirmed.value = items.some((item) =>
+        ['cancelling', 'cancelled'].includes(item.status),
+      )
+    })
+    .catch((error) => {
+      cancelling.value = false
+      if (!signal.aborted) reportApiError(error, '取消失败，请重试')
+    })
+  await cancellationRequest
+}
+
+function cancelOperation() {
+  if (cancelling.value) return
+  cancelling.value = true
+  status.value = '正在取消'
+  if (waitingForQueue.value) {
+    status.value = '已取消'
+    operation?.abort()
+  } else if (batchId.value) {
+    void requestCancellation()
+  }
+}
 
 async function watchExports(items: MaterialExport[], signal: AbortSignal) {
   const ids = new Set(items.map((item) => item.id))
   while (true) {
     signal.throwIfAborted()
-    for (const item of items) store._upsertMaterialExport(item)
-    const completed = items.filter((item) => item.status === 'ready').length
-    if (!items.some(isActive)) {
-      const failed = items.find((item) => item.status !== 'ready')
+    await cancellationRequest
+    updateChildren(items)
+    const tracked = cancellationConfirmed.value
+      ? items.filter((item) => item.metadata?.projectBatchId === batchId.value)
+      : items
+    const completed = tracked.filter((item) => item.status === 'ready').length
+    if (!tracked.some(isActive)) {
+      if (tracked.some((item) => item.status === 'cancelled')) {
+        status.value = completed ? `已取消，保留 ${completed} 个已导出子项目` : '已取消'
+        return
+      }
+      const failed = tracked.find((item) => item.status !== 'ready')
       if (failed) {
         const project = store.songProjects.find((entry) => entry.id === props.projectId)
         const title =
@@ -34,7 +88,10 @@ async function watchExports(items: MaterialExport[], signal: AbortSignal) {
       status.value = `已导出 ${completed} 个子项目`
       return
     }
-    status.value = `正在导出 ${completed}/${ids.size}`
+    status.value =
+      cancelling.value || tracked.some((item) => item.status === 'cancelling')
+        ? '正在取消'
+        : `正在导出 ${completed}/${tracked.length}`
     await abortableSleep(1500, signal)
     items = (await api.fetchProjectMaterialExports(props.projectId, signal)).filter((item) =>
       ids.has(item.id),
@@ -44,56 +101,96 @@ async function watchExports(items: MaterialExport[], signal: AbortSignal) {
 }
 
 async function waitForQueue<T>(submit: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  while (!signal.aborted) {
+  while (true) {
+    signal.throwIfAborted()
+    submitting.value = true
+    let retryDelay = 3000
     try {
       return await submit()
     } catch (error) {
       if (!(error instanceof ApiError) || error.status !== 429) throw error
-      status.value = '等待导出队列空位'
-      await abortableSleep(Math.max(3000, error.retryAfterMs ?? 0), signal)
+      retryDelay = Math.max(retryDelay, error.retryAfterMs ?? 0)
+      if (cancelling.value) {
+        status.value = '已取消'
+        operation?.abort()
+        signal.throwIfAborted()
+      }
+    } finally {
+      submitting.value = false
+    }
+    waitingForQueue.value = true
+    status.value = '等待导出队列空位'
+    try {
+      await abortableSleep(retryDelay, signal)
+    } finally {
+      waitingForQueue.value = false
     }
   }
-  signal.throwIfAborted()
-  throw new Error('导出已取消')
 }
 
-async function run(action: 'export' | 'download') {
+async function watchBundle(item: MaterialExport, signal: AbortSignal, handOffDownload: boolean) {
+  while (isActive(item)) {
+    await cancellationRequest
+    status.value =
+      cancelling.value || item.status === 'cancelling' ? '正在取消' : `正在打包 ${item.progress}%`
+    await abortableSleep(1000, signal)
+    item = await api.fetchMaterialExport(item.id, signal)
+  }
+  await cancellationRequest
+  if (item.status === 'cancelled') {
+    status.value = '已取消'
+    return
+  }
+  if (item.status !== 'ready') throw new Error(item.error || '主项目素材包打包失败')
+  if (cancelling.value || !handOffDownload) {
+    status.value = '素材包已就绪'
+    return
+  }
+  const { url } = await api.materialDownload(item.id, signal)
+  signal.throwIfAborted()
+  if (cancelling.value) {
+    status.value = '素材包已就绪'
+    return
+  }
+  const link = document.createElement('a')
+  link.href = url
+  link.download = item.metadata?.downloadFilename || ''
+  link.rel = 'noopener'
+  link.click()
+  status.value = '已交给浏览器下载'
+}
+
+async function run(action: 'export' | 'download', restored?: MaterialExport[]) {
   if (busy.value) return
   busy.value = true
   status.value = ''
-  const signal = AbortSignal.any([lifetime.signal, currentSession()])
+  operation = new AbortController()
+  const signal = AbortSignal.any([lifetime.signal, currentSession(), operation.signal])
   try {
+    if (restored?.some((item) => item.status === 'cancelling')) {
+      cancelling.value = true
+      cancellationConfirmed.value = true
+    }
     if (action === 'export') {
-      const exports = await waitForQueue(
-        () => api.exportProjectMaterials(props.projectId, signal),
-        signal,
-      )
+      const exports =
+        restored ??
+        (await waitForQueue(() => api.exportProjectMaterials(props.projectId, signal), signal))
+      batchId.value =
+        exports.find((item) => isActive(item) && item.metadata?.projectBatchId)?.metadata
+          ?.projectBatchId || ''
+      if (cancelling.value && !restored) await requestCancellation()
       for (const item of exports) {
         store._upsertMaterialExport(item)
         if (store.activeTaskId === item.taskId) void store._watchMaterialExport(item)
       }
       await watchExports(exports, signal)
     } else {
-      let item = await waitForQueue(
-        () => api.bundleProjectMaterials(props.projectId, signal),
-        signal,
-      )
-      while (!signal.aborted && ['queued', 'running'].includes(item.status)) {
-        status.value = `正在打包 ${item.progress}%`
-        await abortableSleep(3000, signal)
-        signal.throwIfAborted()
-        item = await api.fetchMaterialExport(item.id, signal)
-      }
-      if (item.status !== 'ready') throw new Error(item.error || '主项目素材包打包失败')
-      signal.throwIfAborted()
-      const { url } = await api.materialDownload(item.id)
-      signal.throwIfAborted()
-      const link = document.createElement('a')
-      link.href = url
-      link.download = item.metadata?.downloadFilename || ''
-      link.rel = 'noopener'
-      link.click()
-      status.value = '素材包已就绪'
+      const item =
+        restored?.[0] ??
+        (await waitForQueue(() => api.bundleProjectMaterials(props.projectId, signal), signal))
+      batchId.value = isActive(item) ? item.metadata?.projectBatchId || '' : ''
+      if (cancelling.value && !restored) await requestCancellation()
+      await watchBundle(item, signal, !restored)
     }
   } catch (error) {
     if (signal.aborted) return
@@ -104,6 +201,12 @@ async function run(action: 'export' | 'download') {
       reportApiError(error, action === 'export' ? '批量导出失败' : '下载全部失败')
     }
   } finally {
+    operation?.abort()
+    operation = undefined
+    cancellationRequest = undefined
+    cancellationConfirmed.value = false
+    batchId.value = ''
+    cancelling.value = false
     busy.value = false
   }
 }
@@ -111,23 +214,15 @@ async function run(action: 'export' | 'download') {
 onMounted(async () => {
   if (!props.hasActiveExports) return
   const signal = AbortSignal.any([lifetime.signal, currentSession()])
-  let items: MaterialExport[]
   try {
-    items = await api.fetchProjectMaterialExports(props.projectId, signal)
-  } catch {
-    return
-  }
-  if (signal.aborted || busy.value || !items.some(isActive)) return
-  busy.value = true
-  try {
-    await watchExports(items, signal)
+    const items = await api.fetchProjectMaterialExports(props.projectId, signal)
+    if (signal.aborted || busy.value) return
+    const bundle = items.find((item) => item.kind === 'project_materials' && isActive(item))
+    const children = items.filter((item) => item.kind !== 'project_materials')
+    if (bundle) await run('download', [bundle])
+    else if (children.some(isActive)) await run('export', children)
   } catch (error) {
-    if (!signal.aborted) {
-      status.value = ''
-      reportApiError(error, '恢复导出进度失败')
-    }
-  } finally {
-    busy.value = false
+    if (!signal.aborted) reportApiError(error, '恢复导出进度失败')
   }
 })
 
@@ -137,6 +232,15 @@ onBeforeUnmount(() => lifetime.abort())
 <template>
   <span class="project-material-actions">
     <span v-if="status" class="operation-status" role="status">{{ status }}</span>
+    <button
+      v-if="canCancel"
+      type="button"
+      class="cancel-action"
+      :disabled="cancelling"
+      @click.stop="cancelOperation"
+    >
+      取消
+    </button>
     <button type="button" :disabled="busy" @click.stop="run('export')">导出全部</button>
     <button type="button" :disabled="busy" @click.stop="run('download')">下载全部</button>
   </span>
@@ -156,6 +260,9 @@ button {
   white-space: nowrap;
   cursor: pointer;
   padding: 4px 2px;
+}
+.cancel-action {
+  color: var(--primary);
 }
 button:hover:not(:disabled),
 button:focus-visible {

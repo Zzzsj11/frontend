@@ -148,3 +148,44 @@ def test_worker_drains_one_project_before_claiming_the_next(monkeypatch):
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+def test_cancel_project_batch_preserves_previous_zip_and_is_owner_scoped(client, export_case, monkeypatch):
+    headers, task_id = export_case
+    project = client.get("/api/projects", headers=headers).json()[0]
+    base = f"/api/projects/{project['id']}/material-exports"
+    previous = client.post(f"/api/tasks/{task_id}/material-exports", headers=headers).json()
+
+    async def prepare_archive():
+        async with session_factory() as db:
+            row = await db.get(MaterialExportModel, previous["id"])
+            row.status, row.archive_url = "ready", "https://test.tos/previous.zip"
+            job = await db.get(GenerationJobModel, previous["jobId"])
+            job.status, job.phase = "succeeded", "succeeded"
+            await db.commit()
+
+    asyncio.run(prepare_archive())
+    monkeypatch.setattr(domain, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
+    monkeypatch.setattr(domain, "sign_attachment_url", AsyncMock(return_value="https://download.example/previous.zip"))
+    batch = client.post(base, headers=headers).json()[0]
+    cancel_path = f"{base}/{batch['metadata']['projectBatchId']}/cancel"
+    _, foreign = create_and_login_user(client, "foreign-cancel-exports")
+    assert client.post(cancel_path, headers=foreign).status_code == 404
+    cancelled = client.post(cancel_path, headers=headers)
+    assert cancelled.status_code == 200
+    assert cancelled.json()[0]["status"] == "cancelled"
+    assert client.post(cancel_path, headers=headers).json()[0]["status"] == "cancelled"
+    assert client.get(f"/api/material-exports/{previous['id']}/download", headers=headers).status_code == 200
+
+    bundle = client.post(f"{base}/bundle", headers=headers).json()
+    assert bundle["kind"] == "project_materials"
+    restored = client.get(f"{base}?include_active_bundle=true", headers=headers).json()
+    assert restored[-1]["id"] == bundle["id"]
+    bundle_cancel = client.post(f"{base}/{bundle['metadata']['projectBatchId']}/cancel", headers=headers)
+    assert bundle_cancel.json()[0]["status"] == "cancelled"
+    assert client.get(f"/api/material-exports/{previous['id']}/download", headers=headers).status_code == 200
+
+    manual = client.post(f"/api/tasks/{task_id}/material-exports", headers=headers).json()
+    assert client.post(base, headers=headers).json()[0]["id"] == manual["id"]
+    assert "projectBatchId" not in manual["metadata"]
+    assert client.get(f"/api/material-exports/{manual['id']}", headers=headers).json()["status"] == "queued"

@@ -42,7 +42,14 @@ const latest = (kind: string) =>
   store.exportsByTaskId[store.activeTaskId || '']?.find(
     (item) => (item.kind || 'materials') === kind,
   )
-const busy = (item?: MaterialExport) => !!item && ['queued', 'running'].includes(item.status)
+const readyMaterials = computed(() =>
+  store.exportsByTaskId[store.activeTaskId || '']?.find(
+    (item) =>
+      (item.kind || 'materials') === 'materials' && item.status === 'ready' && item.archiveUrl,
+  ),
+)
+const busy = (item?: MaterialExport) =>
+  !!item && ['queued', 'running', 'cancelling'].includes(item.status)
 const submitting = (kind: string) => store.exportSubmitting[`${store.activeTaskId}:${kind}`]
 const selecting = computed(() => store.lines.some((line) => store.shotSelectionPending[line.id]))
 const label = (kind: string) => (kind === 'video' ? '合并并导出' : '导出素材')
@@ -130,11 +137,9 @@ const stageIndex = (item: MaterialExport) =>
           }}
         </button>
         <button
-          v-if="
-            kind === 'materials' && latest(kind)?.status === 'ready' && latest(kind)?.archiveUrl
-          "
+          v-if="kind === 'materials' && readyMaterials"
           class="btn-outline"
-          @click="downloadMaterials(latest(kind)!.id)"
+          @click="downloadMaterials(readyMaterials!.id)"
         >
           下载素材
         </button>

@@ -12,7 +12,9 @@ export const exportActions = {
     // SSE 重连后的快照与连接末尾 GET 可能乱序到达；同一任务只接受更新的快照，且进度不得倒退。
     if (current && Date.parse(item.updatedAt) < Date.parse(current.updatedAt)) return
     const merged =
-      current && ['queued', 'running'].includes(item.status) && item.progress < current.progress
+      current &&
+      ['queued', 'running', 'cancelling'].includes(item.status) &&
+      item.progress < current.progress
         ? { ...item, progress: current.progress }
         : item
     const next = [merged, ...items.filter((entry) => entry.id !== item.id)]
@@ -25,7 +27,7 @@ export const exportActions = {
     if (
       !item.jobId ||
       (exportStreams.has(item.id) && !exportStreams.get(item.id)!.signal.aborted) ||
-      ['ready', 'failed'].includes(item.status)
+      ['ready', 'failed', 'cancelled'].includes(item.status)
     )
       return
     // 注册到任务 watcher：切换/删除子项目时导出进度 SSE 随任务取消
@@ -49,7 +51,7 @@ export const exportActions = {
           const latest = await api.fetchMaterialExport(item.id)
           this._upsertMaterialExport(latest)
           this.exportConnectionIssues[item.id] = false
-          if (['ready', 'failed'].includes(latest.status)) {
+          if (['ready', 'failed', 'cancelled'].includes(latest.status)) {
             if (latest.jobId)
               await api.acknowledgeGenerationResults([latest.jobId]).catch(() => undefined)
             return
@@ -81,7 +83,7 @@ export const exportActions = {
       const items = await api.fetchMaterialExports(taskId)
       this.exportsByTaskId[taskId] = items
       items
-        .filter((item) => ['queued', 'running'].includes(item.status))
+        .filter((item) => ['queued', 'running', 'cancelling'].includes(item.status))
         .forEach((item) => void this._watchMaterialExport(item))
     } catch (error) {
       reportApiError(error, '导出任务恢复失败')
@@ -97,7 +99,9 @@ export const exportActions = {
     if (!taskId) return
     const key = `${taskId}:${kind}`
     const active = this.exportsByTaskId[taskId]?.some(
-      (item) => (item.kind || 'materials') === kind && ['queued', 'running'].includes(item.status),
+      (item) =>
+        (item.kind || 'materials') === kind &&
+        ['queued', 'running', 'cancelling'].includes(item.status),
     )
     if (
       active ||

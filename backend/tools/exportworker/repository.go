@@ -24,6 +24,7 @@ type repository struct {
 }
 
 var errLost = errors.New("export lease lost")
+var errCancelRequested = errors.New("export cancellation requested")
 
 func (r repository) claim(ctx context.Context, capacity, free int) ([]job, error) {
 	tx, err := r.db.Begin(ctx)
@@ -72,28 +73,28 @@ func (r repository) claim(ctx context.Context, capacity, free int) ([]job, error
 func (r repository) recover(ctx context.Context) error {
 	_, err := r.db.Exec(ctx, `
  WITH stale AS (
-  SELECT j.id,j.attempt,e.status='ready' AND e.deleted_at IS NULL AS ready,e.id AS export_id,e.archive_url,e.archive_size,e.finished_at
+  SELECT j.id,j.attempt,j.phase,e.status='ready' AND e.deleted_at IS NULL AS ready,e.id AS export_id,e.archive_url,e.archive_size,e.finished_at
   FROM generation_jobs j LEFT JOIN material_exports e ON e.generation_job_id=j.id AND e.id=j.request->>'export_id' AND e.user_id=j.user_id
   WHERE j.kind='export' AND j.status='running' AND j.deleted_at IS NULL
   AND coalesce(j.lease_expires_at,j.updated_at+make_interval(secs=>$1)) < now()
   LIMIT 1000 FOR UPDATE OF j SKIP LOCKED
  ), jobs AS (
   UPDATE generation_jobs j SET
-  status=CASE WHEN s.ready THEN 'succeeded' WHEN s.attempt<3 THEN 'queued' ELSE 'failed' END,
-  phase=CASE WHEN s.ready THEN 'succeeded' WHEN s.attempt<3 THEN 'queued' ELSE 'failed' END,
+  status=CASE WHEN s.phase='cancelling' THEN 'cancelled' WHEN s.ready THEN 'succeeded' WHEN s.attempt<3 THEN 'queued' ELSE 'failed' END,
+  phase=CASE WHEN s.phase='cancelling' THEN 'cancelled' WHEN s.ready THEN 'succeeded' WHEN s.attempt<3 THEN 'queued' ELSE 'failed' END,
   progress=CASE WHEN s.ready THEN 100 ELSE j.progress END,
-  attempt=CASE WHEN NOT coalesce(s.ready,false) AND s.attempt<3 THEN s.attempt+1 ELSE s.attempt END,
+  attempt=CASE WHEN s.phase<>'cancelling' AND NOT coalesce(s.ready,false) AND s.attempt<3 THEN s.attempt+1 ELSE s.attempt END,
   result=CASE WHEN s.ready THEN json_build_object('exportId',s.export_id,'archiveUrl',s.archive_url,'archiveSize',s.archive_size) ELSE j.result END,
-  error=CASE WHEN NOT coalesce(s.ready,false) AND s.attempt>=3 THEN 'Worker中断且重试次数已耗尽，请重新提交' ELSE NULL END,
+  error=CASE WHEN s.phase<>'cancelling' AND NOT coalesce(s.ready,false) AND s.attempt>=3 THEN 'Worker中断且重试次数已耗尽，请重新提交' ELSE NULL END,
   started_at=CASE WHEN NOT coalesce(s.ready,false) AND s.attempt<3 THEN NULL ELSE j.started_at END,
-  finished_at=CASE WHEN s.ready THEN coalesce(s.finished_at,now()) WHEN s.attempt>=3 THEN now() ELSE NULL END,
+  finished_at=CASE WHEN s.phase='cancelling' THEN now() WHEN s.ready THEN coalesce(s.finished_at,now()) WHEN s.attempt>=3 THEN now() ELSE NULL END,
   worker_id=NULL, heartbeat_at=NULL,lease_expires_at=NULL,updated_at=now()
   FROM stale s WHERE j.id=s.id RETURNING j.id,j.status,j.error,s.export_id
  )
  UPDATE material_exports e SET status=jobs.status,
- stage=CASE WHEN jobs.status='queued' THEN '任务中断，正在自动恢复' ELSE '导出中断，请重试' END,
- error=jobs.error,finished_at=CASE WHEN jobs.status='failed' THEN now() ELSE NULL END,updated_at=now()
- FROM jobs WHERE e.id=jobs.export_id AND e.status IN ('queued','running') AND e.deleted_at IS NULL AND jobs.status IN ('queued','failed')`, r.leaseSeconds)
+ stage=CASE WHEN jobs.status='cancelled' THEN '已取消' WHEN jobs.status='queued' THEN '任务中断，正在自动恢复' ELSE '导出中断，请重试' END,
+ error=jobs.error,finished_at=CASE WHEN jobs.status IN ('failed','cancelled') THEN now() ELSE NULL END,updated_at=now()
+ FROM jobs WHERE e.id=jobs.export_id AND e.status IN ('queued','running','cancelling') AND e.deleted_at IS NULL AND jobs.status IN ('queued','failed','cancelled')`, r.leaseSeconds)
 	return err
 }
 
@@ -104,6 +105,44 @@ func (r repository) renew(ctx context.Context, j job) error {
 		return errLost
 	}
 	return err
+}
+
+func (r repository) cancellationRequested(ctx context.Context, j job) (bool, error) {
+	var requested bool
+	err := r.db.QueryRow(ctx, `SELECT phase='cancelling' FROM generation_jobs WHERE id=$1 AND worker_id=$2 AND status='running'`, j.ID, r.owner).Scan(&requested)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, errLost
+	}
+	return requested, err
+}
+
+func (r repository) finishCancellation(ctx context.Context, j job) error {
+	return r.locked(ctx, j, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE generation_jobs SET status='cancelled',phase='cancelled',error=NULL,
+finished_at=now(),updated_at=now(),worker_id=NULL,heartbeat_at=NULL,lease_expires_at=NULL
+WHERE id=$1 AND phase='cancelling'`, j.ID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errLost
+		}
+		_, err = tx.Exec(ctx, `UPDATE material_exports SET status='cancelled',stage='已取消',error=NULL,
+archive_url=NULL,archive_size=NULL,finished_at=now(),updated_at=now()
+WHERE id=$1 AND generation_job_id=$2 AND user_id=$3 AND status='cancelling' AND deleted_at IS NULL`, j.Export, j.ID, j.User)
+		return err
+	})
+}
+
+func ensureNotCancelling(ctx context.Context, tx pgx.Tx, jobID string) error {
+	var cancelling bool
+	if err := tx.QueryRow(ctx, `SELECT phase='cancelling' FROM generation_jobs WHERE id=$1`, jobID).Scan(&cancelling); err != nil {
+		return err
+	}
+	if cancelling {
+		return errCancelRequested
+	}
+	return nil
 }
 
 // Always lock the job before its export, matching stale recovery.
@@ -139,6 +178,9 @@ func (r repository) progress(ctx context.Context, j job, percent, count, total i
 			return err
 		}
 		if tag.RowsAffected() != 1 {
+			if err := ensureNotCancelling(ctx, tx, j.ID); err != nil {
+				return err
+			}
 			return errors.New("export unavailable")
 		}
 		_, err = tx.Exec(ctx, `UPDATE generation_jobs SET progress=greatest(progress,$2),updated_at=now() WHERE id=$1`, j.ID, percent)
@@ -148,6 +190,9 @@ func (r repository) progress(ctx context.Context, j job, percent, count, total i
 
 func (r repository) finish(ctx context.Context, j job, archive string, size int64, failure string) error {
 	return r.locked(ctx, j, func(tx pgx.Tx) error {
+		if err := ensureNotCancelling(ctx, tx, j.ID); err != nil {
+			return err
+		}
 		if failure != "" {
 			if _, err := tx.Exec(ctx, `UPDATE material_exports SET status='failed',stage='导出失败',error=$4,finished_at=now(),updated_at=now()
    WHERE id=$1 AND generation_job_id=$2 AND user_id=$3 AND deleted_at IS NULL AND status IN ('queued','running')`, j.Export, j.ID, j.User, failure); err != nil {
@@ -164,6 +209,13 @@ func (r repository) finish(ctx context.Context, j job, archive string, size int6
 		if tag.RowsAffected() != 1 {
 			return errors.New("export unavailable")
 		}
+		if _, err = tx.Exec(ctx, `UPDATE material_exports old SET deleted_at=now(),updated_at=now()
+FROM material_exports current WHERE current.id=$1 AND old.id<>current.id AND old.user_id=current.user_id
+AND old.project_task_id=current.project_task_id AND old.export_kind=current.export_kind
+AND old.status='ready' AND old.deleted_at IS NULL`, j.Export); err != nil {
+			return err
+		}
+
 		_, err = tx.Exec(ctx, `UPDATE generation_jobs SET status='succeeded',phase='succeeded',progress=100,result=json_build_object('exportId',$2::text,'archiveUrl',$3::text,'archiveSize',$4::bigint),
   error=NULL,finished_at=now(),updated_at=now(),worker_id=NULL,heartbeat_at=NULL,lease_expires_at=NULL WHERE id=$1`, j.ID, j.Export, archive, size)
 		return err

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"log"
 	"math"
 	"net/url"
 	"os"
@@ -281,14 +282,24 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		}
 	}
 	sink := &multipart{progress: tracker, ctx: uploadCtx, cancel: cancel, bucket: s.bucket, upload: upload, limit: limit, slots: make(chan struct{}, sourcesPerGroup), buffers: buffers}
-	done := false
+	done, completing := false, false
 	defer func() {
 		cancel(nil)
 		sink.wg.Wait()
 		if !done {
 			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer stop()
-			_ = s.bucket.AbortMultipartUpload(upload, oss.WithContext(cleanup))
+			if err := s.bucket.AbortMultipartUpload(upload, oss.WithContext(cleanup)); err != nil {
+				var serviceErr oss.ServiceError
+				if !errors.As(err, &serviceErr) || serviceErr.Code != "NoSuchUpload" {
+					log.Printf("abort multipart export %s: %v", key, err)
+				}
+			}
+			if completing && errors.Is(context.Cause(uploadCtx), errCancelRequested) {
+				if err := s.bucket.DeleteObject(key, oss.WithContext(cleanup)); err != nil {
+					log.Printf("discard incomplete publication %s: %v", key, err)
+				}
+			}
 		}
 	}()
 	memory := semaphore.NewWeighted(entryMemoryLimit)
@@ -418,6 +429,7 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	for i, part := range sink.parts {
 		parts[i] = *part
 	}
+	completing = true
 	if _, err = s.bucket.CompleteMultipartUpload(upload, parts, oss.WithContext(uploadCtx)); err != nil {
 		return "", 0, errors.New("OSS multipart completion failed")
 	}

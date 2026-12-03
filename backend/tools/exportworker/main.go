@@ -150,9 +150,20 @@ func serve(stop context.Context, r repository, store storage, c config) error {
 }
 
 func execute(r repository, store storage, c config, j job) {
-	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
+	ctx, stop := context.WithCancelCause(context.Background())
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
+		r.watchCancellation(ctx, j, stop)
+	}()
+	heartbeatDone := make(chan struct{})
+	defer func() {
+		stop(nil)
+		<-watchDone
+		<-heartbeatDone
+	}()
+	go func() {
+		defer close(heartbeatDone)
 		ticker := time.NewTicker(min(30*time.Second, c.lease/3))
 		defer ticker.Stop()
 		for {
@@ -164,7 +175,7 @@ func execute(r repository, store storage, c config, j job) {
 				err := r.renew(renewal, j)
 				cancel()
 				if errors.Is(err, errLost) {
-					stop()
+					stop(errLost)
 					return
 				}
 				if err != nil && ctx.Err() == nil {
@@ -175,13 +186,24 @@ func execute(r repository, store storage, c config, j job) {
 	}()
 	archive, size, err := process(ctx, r, store, c, j)
 	failure := ""
-	if err != nil {
+	if err != nil && !errors.Is(context.Cause(ctx), errCancelRequested) && !errors.Is(err, errCancelRequested) {
 		log.Printf("export %s: %v", j.ID, err)
 		failure = "素材导出失败，请重试"
 	}
-	finished, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := r.finish(finished, j, archive, size, failure); err != nil && !errors.Is(err, errLost) && ctx.Err() == nil {
+	finished, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err = r.finish(finished, j, archive, size, failure)
+	cancel()
+	if errors.Is(err, errCancelRequested) {
+		cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
+		if cleanupErr := store.discardCancelledArchive(cleanup, archive); cleanupErr != nil {
+			log.Printf("could not delete cancelled archive %s: %v", j.ID, cleanupErr)
+		}
+		done()
+		finishCancel, done := context.WithTimeout(context.Background(), 5*time.Second)
+		err = r.finishCancellation(finishCancel, j)
+		done()
+	}
+	if err != nil && !errors.Is(err, errLost) {
 		log.Printf("could not publish export %s: %v", j.ID, err)
 	}
 }

@@ -376,6 +376,10 @@ class JobManager:
                     return
                 if job.worker_id and model.worker_id != job.worker_id:
                     return
+                if model.kind == "export" and model.phase == "cancelling":
+                    if job.status not in {"cancelled", "failed", "succeeded"}:
+                        return
+                    job.status, job.phase, job.error = "cancelled", "cancelled", None
                 model.status, model.progress, model.result, model.error = job.status, job.progress, job.result, job.error
                 model.provider, model.provider_task_id = job.provider, job.provider_task_id
                 model.phase = job.phase

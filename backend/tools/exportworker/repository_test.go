@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -88,7 +89,43 @@ func TestPostgresExportLifecycle(t *testing.T) {
 	if err != nil || len(next) != 1 || next[0].ID != bundle.ID || next[0].Attempt != 2 {
 		t.Fatalf("replay %v %v", next, err)
 	}
-	if err = second.finish(ctx, next[0], "", 0, "test error"); err != nil {
+	replayed := next[0]
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "UPDATE generation_jobs SET phase='cancelling' WHERE id=$1", replayed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, "UPDATE material_exports SET status='cancelling' WHERE id=$1", replayed.Export); err != nil {
+		t.Fatal(err)
+	}
+	watchCtx, cancel := context.WithCancelCause(ctx)
+	watcher := make(chan struct{})
+	go func() {
+		defer close(watcher)
+		second.watchCancellation(watchCtx, replayed, cancel)
+	}()
+	defer func() { cancel(nil); <-watcher }()
+	if _, err = tx.Exec(ctx, "SELECT pg_notify('material_export_cancel',$1)", replayed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-watchCtx.Done():
+		if !errors.Is(context.Cause(watchCtx), errCancelRequested) {
+			t.Fatal(context.Cause(watchCtx))
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("worker missed cancellation")
+	}
+	if err = second.finish(ctx, replayed, "https://some.example/cancelled.zip", 1234, ""); !errors.Is(err, errCancelRequested) {
+		t.Fatalf("published archive after cancellation: %v", err)
+	}
+	if err = second.finishCancellation(ctx, replayed); err != nil {
 		t.Fatal(err)
 	}
 	next, err = first.claim(ctx, 5, 5)

@@ -384,10 +384,22 @@ export const exportProjectMaterials = (projectId: string, signal: AbortSignal) =
     [409, 429],
   )
 export const fetchProjectMaterialExports = (projectId: string, signal: AbortSignal) =>
-  apiRequest<MaterialExport[]>(`/projects/${projectId}/material-exports`, {
-    signal,
-    headers: { 'X-Polling': '1' },
-  })
+  apiRequest<MaterialExport[]>(
+    `/projects/${projectId}/material-exports?include_active_bundle=true`,
+    {
+      signal,
+      headers: { 'X-Polling': '1' },
+    },
+  )
+export const cancelProjectMaterialExports = (
+  projectId: string,
+  batchId: string,
+  signal: AbortSignal,
+) =>
+  apiRequest<MaterialExport[]>(
+    `/projects/${projectId}/material-exports/${encodeURIComponent(batchId)}/cancel`,
+    { method: 'POST', signal },
+  )
 export const bundleProjectMaterials = (projectId: string, signal: AbortSignal) =>
   apiRequest<MaterialExport>(
     `/projects/${projectId}/material-exports/bundle`,
@@ -395,8 +407,10 @@ export const bundleProjectMaterials = (projectId: string, signal: AbortSignal) =
     true,
     [409, 429],
   )
-export const materialDownload = (exportId: string) =>
-  apiRequest<{ url: string }>(`/material-exports/${encodeURIComponent(exportId)}/download`)
+export const materialDownload = (exportId: string, signal?: AbortSignal) =>
+  apiRequest<{ url: string }>(`/material-exports/${encodeURIComponent(exportId)}/download`, {
+    signal,
+  })
 export const fetchMaterialExports = (taskId: string) =>
   apiRequest<MaterialExport[]>(`/tasks/${taskId}/material-exports`)
 export const fetchMaterialExport = (exportId: string, signal?: AbortSignal) =>

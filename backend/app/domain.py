@@ -30,7 +30,7 @@ from .database import database_session, session_factory
 from .error_logging import redact_error_text
 from .export_notifications import export_notifications
 from .export_space import ExportSpace
-from .export_state import locked_export
+from .export_state import locked_export, retire_previous_material_exports
 from .generation_constraints import OUTLINE_STALE_SECONDS, PROJECT_TASK_MAX_VIDEOS
 from .generation_timing import generation_elapsed_seconds
 from .image_download import sign_attachment_url
@@ -580,9 +580,9 @@ async def list_projects(user: CurrentUser, db: AsyncSession = Db, limit: int = 1
                 ProjectTaskModel.project_id.in_([project.id for project in projects]),
                 ProjectTaskModel.deleted_at.is_(None),
                 MaterialExportModel.user_id == user.id,
-                MaterialExportModel.export_kind == "materials",
+                MaterialExportModel.export_kind.in_(("materials", "project_materials")),
                 MaterialExportModel.deleted_at.is_(None),
-                MaterialExportModel.status.in_(("queued", "running")),
+                MaterialExportModel.status.in_(("queued", "running", "cancelling")),
             )
             .distinct()
         )
@@ -3034,6 +3034,8 @@ async def _set_export_progress(
             item = await locked_export(session, job, export_id)
             if not item or item.deleted_at is not None:
                 raise RuntimeError("导出任务不存在")
+            if item.status == "cancelling":
+                raise asyncio.CancelledError()
             if item.status not in {"queued", "running"}:
                 raise RuntimeError("导出任务已结束")
             progress = max(item.progress, job.progress, min(progress, 99))
@@ -3375,6 +3377,7 @@ async def _run_material_export(export_id: str, job: Job) -> dict:
                 export.archive_url = archive_url
                 export.archive_size = archive_size
                 export.finished_at = utcnow()
+                await retire_previous_material_exports(session, export)
                 await session.commit()
             return {"exportId": export_id, "archiveUrl": archive_url, "archiveSize": archive_size}
     except Exception as exc:
@@ -3464,7 +3467,13 @@ async def create_project_material_bundle(project_id: str, user: CurrentUser, db:
     exports = MaterialExportModel
     rows = await db.scalars(
         select(exports)
-        .where(exports.user_id == user.id, exports.deleted_at.is_(None), exports.export_kind == "materials", exports.project_task_id.in_([task.id for task in tasks]))
+        .where(
+            exports.user_id == user.id,
+            exports.deleted_at.is_(None),
+            exports.export_kind == "materials",
+            exports.status == "ready",
+            exports.project_task_id.in_([task.id for task in tasks]),
+        )
         .order_by(exports.created_at, exports.id)
     )
     latest = {row.project_task_id: row for row in rows}
@@ -3489,9 +3498,10 @@ async def create_project_material_bundle(project_id: str, user: CurrentUser, db:
     for row in prior:
         if row.input_snapshot.get("exportIds") == ids and row.result_metadata.get("downloadFilename") == filename and row.status in {"queued", "running", "ready"}:
             return material_export_public(row)
-        if row.status in {"queued", "running"}:
+        if row.status in {"queued", "running", "cancelling"}:
             raise HTTPException(409, "该主项目正在打包，请稍后重试")
-        row.deleted_at = utcnow()
+        if row.status != "ready":
+            row.deleted_at = utcnow()
 
     await check_material_export_queue(db, user.id)
     entry = exports(
@@ -3500,7 +3510,7 @@ async def create_project_material_bundle(project_id: str, user: CurrentUser, db:
         project_task_id=tasks[0].id,
         export_kind="project_materials",
         input_snapshot={"exportIds": ids, "taskIds": sorted(latest), "members": project_zip_members(inputs)},
-        result_metadata={"downloadFilename": filename},
+        result_metadata={"downloadFilename": filename, "projectBatchId": uid("batch")},
     )
     db.add(entry)
     await db.flush()
@@ -3544,6 +3554,7 @@ async def run_project_material_bundle(export_id: str, job: Job) -> dict:
                     raise RuntimeError("导出任务已结束")
                 entry.status, entry.stage, entry.progress = "ready", "导出完成", 100
                 entry.archive_url, entry.archive_size, entry.finished_at = archive_url, archive_size, utcnow()
+                await retire_previous_material_exports(session, entry)
                 await session.commit()
             return {"exportId": export_id, "archiveUrl": archive_url, "archiveSize": archive_size}
     except Exception as exc:
@@ -3569,7 +3580,7 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
 
 
 @router.get("/projects/{project_id}/material-exports")
-async def get_project_material_exports(project_id: str, user: CurrentUser, db: AsyncSession = Db) -> list[dict]:
+async def get_project_material_exports(project_id: str, user: CurrentUser, db: AsyncSession = Db, include_active_bundle: bool = False) -> list[dict]:
     await owned_project(db, user.id, project_id)
     exports = MaterialExportModel
     tasks = ProjectTaskModel
@@ -3588,17 +3599,76 @@ async def get_project_material_exports(project_id: str, user: CurrentUser, db: A
     latest = {}
     for row in rows:
         latest.setdefault(row.project_task_id, row)
-    return [material_export_public(row) for row in latest.values()]
+    output = [material_export_public(row) for row in latest.values()]
+    if include_active_bundle:
+        bundle = await db.scalar(
+            select(exports)
+            .join(GenerationJobModel, GenerationJobModel.id == exports.generation_job_id)
+            .where(
+                exports.user_id == user.id,
+                GenerationJobModel.project_id == project_id,
+                exports.deleted_at.is_(None),
+                exports.export_kind == "project_materials",
+                exports.status.in_(("queued", "running", "cancelling")),
+            )
+            .order_by(exports.created_at.desc())
+            .limit(1)
+        )
+        if bundle:
+            output.append(material_export_public(bundle))
+    return output
+
+
+@router.post("/projects/{project_id}/material-exports/{batch_id}/cancel")
+async def cancel_project_material_exports(project_id: str, batch_id: str, user: CurrentUser, db: AsyncSession = Db) -> list[dict]:
+    await db.scalar(select(UserModel).where(UserModel.id == user.id).with_for_update())
+    await owned_project(db, user.id, project_id)
+    exports = MaterialExportModel
+    jobs_model = GenerationJobModel
+    rows = (
+        await db.execute(
+            select(jobs_model, exports)
+            .join(exports, exports.generation_job_id == jobs_model.id)
+            .where(
+                jobs_model.user_id == user.id,
+                jobs_model.project_id == project_id,
+                jobs_model.kind == "export",
+                jobs_model.deleted_at.is_(None),
+                exports.user_id == user.id,
+                exports.deleted_at.is_(None),
+                exports.export_kind.in_(("materials", "project_materials")),
+                exports.result_metadata["projectBatchId"].as_string() == batch_id,
+            )
+            .order_by(jobs_model.id)
+            .with_for_update(of=jobs_model)
+        )
+    ).all()
+    if not rows:
+        raise HTTPException(404, "导出批次不存在")
+    now = utcnow()
+    for job, item in rows:
+        if item.status not in {"queued", "running", "cancelling"} or job.status not in {"queued", "running"}:
+            continue
+        if job.status == "queued":
+            item.status, item.stage, item.finished_at = "cancelled", "已取消", now
+            job.status, job.phase, job.finished_at = "cancelled", "cancelled", now
+        elif job.phase != "cancelling":
+            item.status, item.stage = "cancelling", "正在取消"
+            job.phase = "cancelling"
+            if db.get_bind().dialect.name == "postgresql":
+                await db.execute(select(func.pg_notify("material_export_cancel", job.id)))
+    await db.commit()
+    return [material_export_public(item) for _, item in rows]
 
 
 @router.post("/projects/{project_id}/material-exports", status_code=202)
 async def create_project_material_exports(project_id: str, user: CurrentUser, db: AsyncSession = Db) -> list[dict]:
     await db.scalar(select(UserModel).where(UserModel.id == user.id).with_for_update())
     _, tasks = await project_export_inputs(db, user.id, project_id)
-    return await enqueue_material_exports(db, user.id, tasks)
+    return await enqueue_material_exports(db, user.id, tasks, project_batch_id=uid("batch"))
 
 
-async def enqueue_material_exports(db: AsyncSession, user_id: str, tasks: list[ProjectTaskModel]) -> list[dict]:
+async def enqueue_material_exports(db: AsyncSession, user_id: str, tasks: list[ProjectTaskModel], project_batch_id: str | None = None) -> list[dict]:
     active = {
         item.project_task_id: item
         for item in await db.scalars(
@@ -3606,18 +3676,30 @@ async def enqueue_material_exports(db: AsyncSession, user_id: str, tasks: list[P
                 MaterialExportModel.user_id == user_id,
                 MaterialExportModel.project_task_id.in_([task.id for task in tasks]),
                 MaterialExportModel.export_kind == "materials",
-                MaterialExportModel.status.in_(("queued", "running")),
+                MaterialExportModel.status.in_(("queued", "running", "cancelling")),
                 MaterialExportModel.deleted_at.is_(None),
             )
         )
     }
+    existing_batch = next((item.result_metadata.get("projectBatchId") for item in active.values() if item.result_metadata.get("projectBatchId")), None)
+    if project_batch_id and existing_batch:
+        original = await db.scalars(
+            select(MaterialExportModel).where(
+                MaterialExportModel.user_id == user_id,
+                MaterialExportModel.project_task_id.in_([task.id for task in tasks]),
+                MaterialExportModel.deleted_at.is_(None),
+                MaterialExportModel.result_metadata["projectBatchId"].as_string() == existing_batch,
+            )
+        )
+        by_task = {**active, **{item.project_task_id: item for item in original}}
+        return [material_export_public(by_task[task.id]) for task in tasks if task.id in by_task]
     pending = [task for task in tasks if task.id not in active]
     created = []
     if pending:
         await check_material_export_queue(db, user_id, len(pending))
         enqueued_at = utcnow()
         for task in pending:
-            export, job = await enqueue_material_export(db, user_id, task, enqueued_at)
+            export, job = await enqueue_material_export(db, user_id, task, enqueued_at, project_batch_id)
             active[task.id] = export
             created.append(job)
         await db.commit()
@@ -3627,19 +3709,23 @@ async def enqueue_material_exports(db: AsyncSession, user_id: str, tasks: list[P
     return response
 
 
-async def enqueue_material_export(db: AsyncSession, user_id: str, task: ProjectTaskModel, now: datetime) -> tuple[MaterialExportModel, Job]:
-    # 清理同任务的历史已完成/已失败导出（每个子项目只保留最新一次）
+async def enqueue_material_export(db: AsyncSession, user_id: str, task: ProjectTaskModel, now: datetime, project_batch_id: str | None) -> tuple[MaterialExportModel, Job]:
+    # 上一次成功的 ZIP 在替换成功前保持可下载。
     await db.execute(
         update(MaterialExportModel)
         .where(
             MaterialExportModel.project_task_id == task.id,
+            MaterialExportModel.user_id == user_id,
             MaterialExportModel.export_kind == "materials",
             MaterialExportModel.deleted_at.is_(None),
-            MaterialExportModel.status.in_(("ready", "failed", "cancelled")),
+            MaterialExportModel.status.in_(("failed", "cancelled")),
         )
         .values(deleted_at=now)
     )
-    export = MaterialExportModel(id=uid("export"), user_id=user_id, project_task_id=task.id, result_metadata={"downloadFilename": await material_filename(db, task, user_id)})
+    metadata = {"downloadFilename": await material_filename(db, task, user_id)}
+    if project_batch_id:
+        metadata["projectBatchId"] = project_batch_id
+    export = MaterialExportModel(id=uid("export"), user_id=user_id, project_task_id=task.id, result_metadata=metadata)
     db.add(export)
     await db.flush()
     export_id = export.id
@@ -3736,7 +3822,7 @@ async def material_export_events(export_id: str, request: Request, user: Current
                         payload = {"type": "export", "export": material_export_public(current)}
                         yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                         last = marker
-                    if current.status in {"ready", "failed"}:
+                    if current.status in {"ready", "failed", "cancelled"}:
                         return
                 refresh = not listening
                 try:

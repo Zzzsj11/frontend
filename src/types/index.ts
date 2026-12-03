@@ -449,7 +449,7 @@ export interface TimelineClip {
 
 /** 合成状态 */
 export interface SynthesisState {
-  status: 'idle' | 'queued' | 'running' | 'ready' | 'failed'
+  status: 'idle' | MaterialExport['status']
   progress: number
   stage?: string
   videoUrl?: string
@@ -460,6 +460,7 @@ export interface MaterialExport {
   kind?: 'materials' | 'video' | 'project_materials'
   metadata?: {
     downloadFilename?: string
+    projectBatchId?: string
     width?: number
     height?: number
     duration?: number
@@ -469,7 +470,7 @@ export interface MaterialExport {
   id: string
   taskId: string
   jobId?: string
-  status: 'queued' | 'running' | 'ready' | 'failed'
+  status: 'queued' | 'running' | 'cancelling' | 'ready' | 'failed' | 'cancelled'
   progress: number
   stage: string
   totalAssets: number

@@ -1,0 +1,66 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/aliyun/aliyun-oss-go-sdk/oss"
+	"github.com/jackc/pgx/v5"
+)
+
+func (r repository) watchCancellation(ctx context.Context, j job, cancel context.CancelCauseFunc) {
+	for ctx.Err() == nil {
+		open, stop := context.WithTimeout(ctx, 2*time.Second)
+		conn, err := pgx.ConnectConfig(open, r.db.Config().ConnConfig.Copy())
+		if err == nil {
+			_, err = conn.Exec(open, "LISTEN material_export_cancel")
+		}
+		stop()
+		// Subscribe first, then check durable state to cover notifications sent before LISTEN.
+		if r.checkCancellation(ctx, j, cancel) && conn != nil {
+			for err == nil && ctx.Err() == nil {
+				event, waitErr := conn.WaitForNotification(ctx)
+				err = waitErr
+				if err == nil && event.Payload == j.ID && !r.checkCancellation(ctx, j, cancel) {
+					break
+				}
+			}
+		}
+		if conn != nil {
+			closeCtx, done := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = conn.Close(closeCtx)
+			done()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (r repository) checkCancellation(ctx context.Context, j job, cancel context.CancelCauseFunc) bool {
+	check, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	requested, err := r.cancellationRequested(check, j)
+	if requested {
+		cancel(errCancelRequested)
+	} else if errors.Is(err, errLost) {
+		cancel(errLost)
+	}
+	return err == nil && !requested
+}
+
+func (s storage) discardCancelledArchive(ctx context.Context, archive string) error {
+	if archive == "" {
+		return nil
+	}
+	address, err := url.Parse(archive)
+	if err != nil {
+		return err
+	}
+	return s.bucket.DeleteObject(strings.TrimPrefix(address.Path, "/"), oss.WithContext(ctx))
+}

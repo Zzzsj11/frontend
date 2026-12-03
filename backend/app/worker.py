@@ -237,6 +237,13 @@ async def _recover_stale(kinds: tuple[str, ...], providers: tuple[str, ...], que
                 from .models import MaterialExportModel
 
                 delivered = await session.get(MaterialExportModel, (model.request or {}).get("export_id", ""), with_for_update=True)
+                if model.kind == "export" and model.phase == "cancelling":
+                    from .export_state import sync_export_failure
+
+                    model.status, model.phase, model.finished_at = "cancelled", "cancelled", utcnow()
+                    model.worker_id = model.heartbeat_at = model.lease_expires_at = None
+                    await sync_export_failure(session, model)
+                    continue
                 if delivered and delivered.deleted_at is None and delivered.generation_job_id == model.id and delivered.status == "ready":
                     model.status, model.phase, model.progress = "succeeded", "succeeded", 100
                     model.result = {"exportId": delivered.id, "archiveUrl": delivered.archive_url, "archiveSize": delivered.archive_size}
