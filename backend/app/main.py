@@ -53,6 +53,7 @@ from .database import close_database, database_ok, database_session, init_databa
 from .domain import owned_line, owned_project, owned_task, project_audio_json, uid, visible_humans
 from .domain import router as domain_router
 from .error_logging import expire_client_errors, record_api_error, request_payload
+from .export_notifications import export_notifications
 from .generation_constraints import PROJECT_TASK_MAX_VIDEOS
 from .generation_preferences import router as generation_preferences_router
 from .image_download import router as image_download_router
@@ -188,6 +189,7 @@ async def lifespan(_app: FastAPI):
         with suppress(asyncio.CancelledError):
             await reaper
         await close_redis()
+        await export_notifications.close()
         await close_database()
 
 

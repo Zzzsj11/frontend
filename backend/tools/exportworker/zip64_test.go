@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"golang.org/x/sync/semaphore"
@@ -53,9 +55,17 @@ func TestVideoArchiveWaitsForFirstFiftyParts(t *testing.T) {
 	payload := bytes.Repeat([]byte("a"), 100<<10)
 	var mu sync.Mutex
 	parts := make(map[int][]byte)
+	firstRead := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, "/1") {
+				select {
+				case <-firstRead:
+				case <-time.After(5 * time.Second):
+					t.Error("no progress reported while the first source was blocked")
+				}
+			}
 			if strings.HasSuffix(r.URL.Path, "/51") {
 				mu.Lock()
 				if len(parts) != 50 {
@@ -114,12 +124,18 @@ func TestVideoArchiveWaitsForFirstFiftyParts(t *testing.T) {
 		m.sources = append(m.sources, source{URL: fmt.Sprintf("https://%s/media/%d", host, i), Name: fmt.Sprintf("videos/%02d.mp4", i), Bytes: claimedSize})
 	}
 	var counts []int
-	progress := func(count int, _, _ int64) error { counts = append(counts, count); return nil }
+	progress := func(count int, _, _ int64) error {
+		counts = append(counts, count)
+		if len(counts) == 1 && count > 0 && count < 50 {
+			firstRead <- struct{}{}
+		}
+		return nil
+	}
 	_, size, err := store.buildArchive(context.Background(), "asset.zip", m, 16<<20, progress, func(source, int64) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parts) != 52 || fmt.Sprint(counts) != "[50 51 51]" {
+	if len(parts) != 52 || !slices.IsSorted(counts) || !slices.Contains(counts, 50) || len(counts) < 3 || counts[len(counts)-1] != 51 {
 		t.Fatalf("unexpected parts/progress: %d %v", len(parts), counts)
 	}
 	var raw bytes.Buffer

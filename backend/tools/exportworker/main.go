@@ -213,7 +213,7 @@ func process(ctx context.Context, r repository, store storage, c config, j job) 
 	}
 	return store.buildArchive(ctx, key, m, c.limit, func(count int, bytes, size int64) error {
 		percent := 5 + 80*count/max(1, len(m.sources))
-		stage := fmt.Sprintf("正在打包并上传 %d/%d", count, len(m.sources))
+		stage := fmt.Sprintf("已读取素材 %d/%d，正在打包并上传", count, len(m.sources))
 		if size > 0 {
 			percent, stage = 95, "正在确认素材包"
 		}

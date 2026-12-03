@@ -278,16 +278,28 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	direct := (limit+partSize-1)/partSize+int64(len(m.sources))+1 <= maxMultipartParts
 	entries := make([]zipEntry, 0, len(m.sources)+1)
 	var totalBytes int64
+	var readCount atomic.Int64
+	var readBytes atomic.Int64
+	var lastReport time.Time
 	for first := 0; first < len(m.sources); first += sourcesPerGroup {
 		last := min(first+sourcesPerGroup, len(m.sources))
 		groupErr := func() error {
 			pending := make([]chan preparedEntry, last-first)
+			read := make(chan struct{}, 1)
+			var reportDue <-chan time.Time
 			for n, item := range m.sources[first:last] {
 				pending[n] = make(chan preparedEntry, 1)
 				go func(out chan preparedEntry) {
 					entry := s.prepareEntry(uploadCtx, item, sourceCap, dir, memory, budget)
 					if entry.err != nil {
 						cancel(entry.err)
+					} else {
+						readBytes.Add(entry.size)
+						readCount.Add(1)
+						select {
+						case read <- struct{}{}:
+						default:
+						}
 					}
 					out <- entry
 				}(pending[n])
@@ -302,7 +314,28 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 				}
 			}()
 			for n, out := range pending {
-				prepared := <-out
+				var prepared preparedEntry
+			waitForEntry:
+				for {
+					select {
+					case prepared = <-out:
+						break waitForEntry
+					case <-read:
+						if reportDue == nil {
+							reportDue = time.After(max(0, 250*time.Millisecond-time.Since(lastReport)))
+						}
+					case <-reportDue:
+						reportDue = nil
+						if uploadCtx.Err() != nil {
+							continue
+						}
+						if err := progress(int(readCount.Load()), readBytes.Load(), 0); err != nil {
+							cancel(err)
+							return err
+						}
+						lastReport = time.Now()
+					}
+				}
 				pending[n] = nil
 				if err := context.Cause(uploadCtx); err != nil {
 					if prepared.body != nil {
@@ -325,11 +358,13 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 					}
 				}
 			}
-			sink.wg.Wait()
-			if err := context.Cause(uploadCtx); err != nil {
+			if err := progress(last, totalBytes, 0); err != nil {
+				cancel(err)
 				return err
 			}
-			return progress(last, totalBytes, 0)
+			lastReport = time.Now()
+			sink.wg.Wait()
+			return context.Cause(uploadCtx)
 		}()
 		if groupErr != nil {
 			return "", 0, groupErr

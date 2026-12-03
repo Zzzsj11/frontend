@@ -28,6 +28,7 @@ from .config import settings
 from .custom_storyboard import PROMPT_ADMISSION_LIMIT, pending_outlines
 from .database import database_session, session_factory
 from .error_logging import redact_error_text
+from .export_notifications import export_notifications
 from .export_space import ExportSpace
 from .export_state import locked_export
 from .generation_constraints import OUTLINE_STALE_SECONDS, PROJECT_TASK_MAX_VIDEOS
@@ -3718,19 +3719,31 @@ async def material_export_events(export_id: str, request: Request, user: Current
     await db.close()
 
     async def stream():
+        changed = export_notifications.subscribe(export_id)
         last = None
-        while not await request.is_disconnected() and await stream_session_active(request, user.id):
-            async with session_factory() as session:
-                current = await session.get(MaterialExportModel, export_id)
-            if not current or current.deleted_at is not None or current.user_id != user.id:
-                return
-            marker = (current.status, current.progress, current.stage, current.updated_at)
-            if marker != last:
-                payload = {"type": "export", "export": material_export_public(current)}
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                last = marker
-            if current.status in {"ready", "failed"}:
-                return
-            await asyncio.sleep(0.75)
+        refresh = True
+        try:
+            while not await request.is_disconnected() and await stream_session_active(request, user.id):
+                listening = await export_notifications.ensure_connected()
+                if refresh or changed.is_set() or not listening:
+                    changed.clear()
+                    async with session_factory() as session:
+                        current = await session.get(MaterialExportModel, export_id)
+                    if not current or current.deleted_at is not None or current.user_id != user.id:
+                        return
+                    marker = (current.status, current.progress, current.stage, current.updated_at)
+                    if marker != last:
+                        payload = {"type": "export", "export": material_export_public(current)}
+                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        last = marker
+                    if current.status in {"ready", "failed"}:
+                        return
+                refresh = not listening
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=15 if listening else 2)
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            export_notifications.unsubscribe(export_id, changed)
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
