@@ -194,6 +194,9 @@ func execute(r repository, store storage, c config, j job) {
 	err = r.finish(finished, j, archive, size, failure)
 	cancel()
 	if errors.Is(err, errCancelRequested) {
+		if archive != "" {
+			r.reportCancellationStage(j, "移除未交付的 ZIP")
+		}
 		cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
 		if cleanupErr := store.discardCancelledArchive(cleanup, archive); cleanupErr != nil {
 			log.Printf("could not delete cancelled archive %s: %v", j.ID, cleanupErr)
@@ -240,5 +243,7 @@ func process(ctx context.Context, r repository, store storage, c config, j job) 
 		_, err := r.db.Exec(ctx, `UPDATE digital_humans SET avatar_file_size=$4,updated_at=now() WHERE id=$1 AND user_id=$2 AND avatar_url=$3
    AND scope='private' AND deleted_at IS NULL AND avatar_file_size IS NULL`, item.ID, j.User, item.URL, size)
 		return err
+	}, func(stage string) {
+		r.reportCancellationStage(j, stage)
 	})
 }

@@ -107,7 +107,7 @@ func TestArchiveMultipart(t *testing.T) {
 		return nil
 	}
 	save := func(source, int64) error { return nil }
-	_, size, err := store.buildArchive(context.Background(), "asset.zip", data, 2*partSize, progress, save)
+	_, size, err := store.buildArchive(context.Background(), "asset.zip", data, 2*partSize, progress, save, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestArchiveMultipart(t *testing.T) {
 			t.Fatalf("incorrect member %s: %v", name, err)
 		}
 	}
-	if _, _, err = store.buildArchive(context.Background(), "asset.zip", data, 500, progress, save); err == nil || !aborted {
+	if _, _, err = store.buildArchive(context.Background(), "asset.zip", data, 500, progress, save, nil); err == nil || !aborted {
 		t.Fatalf("limited archive should abort: %v", err)
 	}
 }

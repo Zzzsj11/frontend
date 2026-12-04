@@ -134,7 +134,7 @@ func TestVideoArchiveWaitsForFirstFiftyParts(t *testing.T) {
 		}
 		return nil
 	}
-	_, size, err := store.buildArchive(context.Background(), "asset.zip", m, 16<<20, progress, func(source, int64) error { return nil })
+	_, size, err := store.buildArchive(context.Background(), "asset.zip", m, 16<<20, progress, func(source, int64) error { return nil }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

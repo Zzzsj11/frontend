@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as api from '../api/domain'
 import { currentSession } from '../api/client'
 import type { MaterialExport } from '../types'
@@ -8,7 +8,11 @@ import { confirmDialog } from '../composables/useConfirmDialog'
 import { useProjectStore } from '../stores/project'
 import { abortableSleep } from '../utils/generationPoller'
 
-const props = defineProps<{ projectId: string; projectName: string; hasActiveExports?: boolean }>()
+const props = defineProps<{
+  projectId: string
+  projectName: string
+  shouldRestoreExports?: boolean
+}>()
 
 const store = useProjectStore()
 const lifetime = new AbortController()
@@ -19,6 +23,20 @@ const waitingForQueue = ref(false)
 const submitting = ref(false)
 const cancelling = ref(false)
 const cancellationConfirmed = ref(false)
+const cleanupStage = ref('')
+const cleanupStartedAt = ref(0)
+const clock = ref(Date.now())
+const cleanupElapsed = computed(() =>
+  Math.max(0, Math.floor((clock.value - cleanupStartedAt.value) / 1000)),
+)
+watch(cleanupStartedAt, (startedAt, _, onCleanup) => {
+  if (!startedAt) return
+  clock.value = Date.now()
+  const timer = window.setInterval(() => {
+    clock.value = Date.now()
+  }, 1000)
+  onCleanup(() => window.clearInterval(timer))
+})
 let operation: AbortController | undefined
 let cancellationRequest: Promise<void> | undefined
 
@@ -33,6 +51,12 @@ function updateChildren(items: MaterialExport[]) {
   }
 }
 
+function updateCleanupDetails(item?: MaterialExport) {
+  if (item?.status !== 'cancelling') return
+  cleanupStage.value = item.stage && item.stage !== '正在取消' ? item.stage : ''
+  cleanupStartedAt.value = Date.parse(item.metadata?.cancelRequestedAt || '') || 0
+}
+
 async function requestCancellation() {
   if (!operation || !batchId.value) return
   const signal = AbortSignal.any([lifetime.signal, currentSession(), operation.signal])
@@ -40,6 +64,7 @@ async function requestCancellation() {
     .cancelProjectMaterialExports(props.projectId, batchId.value, signal)
     .then((items) => {
       updateChildren(items)
+      updateCleanupDetails(items.find((item) => item.status === 'cancelling'))
       cancellationConfirmed.value = items.some((item) =>
         ['cancelling', 'cancelled'].includes(item.status),
       )
@@ -72,6 +97,7 @@ async function watchExports(items: MaterialExport[], signal: AbortSignal) {
     const tracked = cancellationConfirmed.value
       ? items.filter((item) => item.metadata?.projectBatchId === batchId.value)
       : items
+    updateCleanupDetails(tracked.find((item) => item.status === 'cancelling'))
     const completed = tracked.filter((item) => item.status === 'ready').length
     if (!tracked.some(isActive)) {
       if (tracked.some((item) => item.status === 'cancelled')) {
@@ -131,10 +157,26 @@ async function waitForQueue<T>(submit: () => Promise<T>, signal: AbortSignal): P
 async function watchBundle(item: MaterialExport, signal: AbortSignal, handOffDownload: boolean) {
   while (isActive(item)) {
     await cancellationRequest
+    updateCleanupDetails(item)
     status.value =
       cancelling.value || item.status === 'cancelling' ? '正在取消' : `正在打包 ${item.progress}%`
     await abortableSleep(1000, signal)
-    item = await api.fetchMaterialExport(item.id, signal)
+    try {
+      item = await api.fetchMaterialExport(item.id, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!cancelling.value && item.status !== 'cancelling') throw error
+      if (
+        error instanceof ApiError &&
+        error.status !== undefined &&
+        error.status > 0 &&
+        error.status < 500 &&
+        error.status !== 429
+      )
+        throw error
+      status.value = '正在取消，正在重连'
+      await abortableSleep(2000, signal)
+    }
   }
   await cancellationRequest
   if (item.status === 'cancelled') {
@@ -205,6 +247,8 @@ async function run(action: 'export' | 'download', restored?: MaterialExport[]) {
     operation = undefined
     cancellationRequest = undefined
     cancellationConfirmed.value = false
+    cleanupStartedAt.value = 0
+    cleanupStage.value = ''
     batchId.value = ''
     cancelling.value = false
     busy.value = false
@@ -212,7 +256,7 @@ async function run(action: 'export' | 'download', restored?: MaterialExport[]) {
 }
 
 onMounted(async () => {
-  if (!props.hasActiveExports) return
+  if (!props.shouldRestoreExports) return
   const signal = AbortSignal.any([lifetime.signal, currentSession()])
   try {
     const items = await api.fetchProjectMaterialExports(props.projectId, signal)
@@ -221,6 +265,7 @@ onMounted(async () => {
     const children = items.filter((item) => item.kind !== 'project_materials')
     if (bundle) await run('download', [bundle])
     else if (children.some(isActive)) await run('export', children)
+    else if (items.some((item) => item.status === 'cancelled')) status.value = '已取消'
   } catch (error) {
     if (!signal.aborted) reportApiError(error, '恢复导出进度失败')
   }
@@ -243,6 +288,12 @@ onBeforeUnmount(() => lifetime.abort())
     </button>
     <button type="button" :disabled="busy" @click.stop="run('export')">导出全部</button>
     <button type="button" :disabled="busy" @click.stop="run('download')">下载全部</button>
+    <small v-if="cleanupStage || cleanupStartedAt" class="cleanup-detail">
+      {{ cleanupStage }}
+      <span v-if="cleanupStartedAt"
+        >{{ cleanupStage ? ' · ' : '' }}已等待 {{ cleanupElapsed }} 秒</span
+      >
+    </small>
   </span>
 </template>
 
@@ -250,7 +301,14 @@ onBeforeUnmount(() => lifetime.abort())
 .project-material-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+}
+.cleanup-detail {
+  flex-basis: 100%;
+  text-align: end;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
 }
 button {
   border: 0;

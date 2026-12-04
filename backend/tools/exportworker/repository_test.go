@@ -122,6 +122,11 @@ func TestPostgresExportLifecycle(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("worker missed cancellation")
 	}
+	second.reportCancellationStage(replayed, "清理 OSS 上传分片")
+	var stage string
+	if err = db.QueryRow(ctx, "SELECT stage FROM material_exports WHERE id=$1", replayed.Export).Scan(&stage); err != nil || stage != "清理 OSS 上传分片" {
+		t.Fatalf("cancellation stage not published: %q %v", stage, err)
+	}
 	if err = second.finish(ctx, replayed, "https://some.example/cancelled.zip", 1234, ""); !errors.Is(err, errCancelRequested) {
 		t.Fatalf("published archive after cancellation: %v", err)
 	}

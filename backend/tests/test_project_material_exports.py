@@ -183,6 +183,10 @@ def test_cancel_project_batch_preserves_previous_zip_and_is_owner_scoped(client,
     assert restored[-1]["id"] == bundle["id"]
     bundle_cancel = client.post(f"{base}/{bundle['metadata']['projectBatchId']}/cancel", headers=headers)
     assert bundle_cancel.json()[0]["status"] == "cancelled"
+    assert client.get("/api/projects", headers=headers).json()[0]["hasCancelledMaterialExports"] is True
+    assert not any(item["kind"] == "project_materials" for item in client.get(f"{base}?include_active_bundle=true", headers=headers).json())
+    restored = client.get(f"{base}?include_active_bundle=true&include_cancelled_bundle=true", headers=headers).json()
+    assert restored[-1]["id"] == bundle["id"] and restored[-1]["status"] == "cancelled"
     assert client.get(f"/api/material-exports/{previous['id']}/download", headers=headers).status_code == 200
 
     manual = client.post(f"/api/tasks/{task_id}/material-exports", headers=headers).json()

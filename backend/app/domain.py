@@ -572,26 +572,28 @@ async def list_projects(user: CurrentUser, db: AsyncSession = Db, limit: int = 1
                 "updatedAt": task.updated_at.isoformat(),
             }
         )
-    active_export_projects = set(
-        await db.scalars(
-            select(ProjectTaskModel.project_id)
-            .join(MaterialExportModel, MaterialExportModel.project_task_id == ProjectTaskModel.id)
-            .where(
-                ProjectTaskModel.project_id.in_([project.id for project in projects]),
-                ProjectTaskModel.deleted_at.is_(None),
-                MaterialExportModel.user_id == user.id,
-                MaterialExportModel.export_kind.in_(("materials", "project_materials")),
-                MaterialExportModel.deleted_at.is_(None),
-                MaterialExportModel.status.in_(("queued", "running", "cancelling")),
-            )
-            .distinct()
+    export_projects = await db.execute(
+        select(ProjectTaskModel.project_id, (MaterialExportModel.status == "cancelled").label("cancelled"))
+        .join(MaterialExportModel, MaterialExportModel.project_task_id == ProjectTaskModel.id)
+        .where(
+            ProjectTaskModel.project_id.in_([project.id for project in projects]),
+            ProjectTaskModel.deleted_at.is_(None),
+            MaterialExportModel.user_id == user.id,
+            MaterialExportModel.export_kind.in_(("materials", "project_materials")),
+            MaterialExportModel.deleted_at.is_(None),
+            MaterialExportModel.status.in_(("queued", "running", "cancelling", "cancelled")),
         )
+        .distinct()
     )
+    active_export_projects, cancelled_export_projects = set(), set()
+    for project_id, cancelled in export_projects:
+        (cancelled_export_projects if cancelled else active_export_projects).add(project_id)
     return [
         {
             **project_json(project),
             "tasks": by_project.get(project.id, []),
             **({"hasActiveMaterialExports": True} if project.id in active_export_projects else {}),
+            **({"hasCancelledMaterialExports": True} if project.id in cancelled_export_projects else {}),
         }
         for project in projects
     ]
@@ -3580,7 +3582,9 @@ async def create_material_export(task_id: str, user: CurrentUser, db: AsyncSessi
 
 
 @router.get("/projects/{project_id}/material-exports")
-async def get_project_material_exports(project_id: str, user: CurrentUser, db: AsyncSession = Db, include_active_bundle: bool = False) -> list[dict]:
+async def get_project_material_exports(
+    project_id: str, user: CurrentUser, db: AsyncSession = Db, include_active_bundle: bool = False, include_cancelled_bundle: bool = False
+) -> list[dict]:
     await owned_project(db, user.id, project_id)
     exports = MaterialExportModel
     tasks = ProjectTaskModel
@@ -3600,7 +3604,7 @@ async def get_project_material_exports(project_id: str, user: CurrentUser, db: A
     for row in rows:
         latest.setdefault(row.project_task_id, row)
     output = [material_export_public(row) for row in latest.values()]
-    if include_active_bundle:
+    if include_active_bundle or include_cancelled_bundle:
         bundle = await db.scalar(
             select(exports)
             .join(GenerationJobModel, GenerationJobModel.id == exports.generation_job_id)
@@ -3609,12 +3613,11 @@ async def get_project_material_exports(project_id: str, user: CurrentUser, db: A
                 GenerationJobModel.project_id == project_id,
                 exports.deleted_at.is_(None),
                 exports.export_kind == "project_materials",
-                exports.status.in_(("queued", "running", "cancelling")),
             )
-            .order_by(exports.created_at.desc())
+            .order_by(exports.created_at.desc(), exports.id.desc())
             .limit(1)
         )
-        if bundle:
+        if bundle and ((include_active_bundle and bundle.status in {"queued", "running", "cancelling"}) or (include_cancelled_bundle and bundle.status == "cancelled")):
             output.append(material_export_public(bundle))
     return output
 
@@ -3653,7 +3656,8 @@ async def cancel_project_material_exports(project_id: str, batch_id: str, user: 
             item.status, item.stage, item.finished_at = "cancelled", "已取消", now
             job.status, job.phase, job.finished_at = "cancelled", "cancelled", now
         elif job.phase != "cancelling":
-            item.status, item.stage = "cancelling", "正在取消"
+            item.status, item.stage = "cancelling", "停止素材传输"
+            item.result_metadata = {**item.result_metadata, "cancelRequestedAt": now.isoformat()}
             job.phase = "cancelling"
             if db.get_bind().dialect.name == "postgresql":
                 await db.execute(select(func.pg_notify("material_export_cancel", job.id)))

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"net/url"
 	"strings"
 	"time"
@@ -52,6 +53,18 @@ func (r repository) checkCancellation(ctx context.Context, j job, cancel context
 		cancel(errLost)
 	}
 	return err == nil && !requested
+}
+
+func (r repository) reportCancellationStage(j job, stage string) {
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	_, err := r.db.Exec(ctx, `UPDATE material_exports e SET stage=$4,updated_at=now()
+FROM generation_jobs j WHERE e.id=$1 AND e.generation_job_id=j.id AND e.user_id=$2
+AND e.status='cancelling' AND e.deleted_at IS NULL AND j.worker_id=$3
+AND j.phase='cancelling' AND j.status='running' AND j.lease_expires_at>now()`, j.Export, j.User, r.owner, stage)
+	if err != nil {
+		log.Printf("could not report cancellation stage %s: %v", j.ID, err)
+	}
 }
 
 func (s storage) discardCancelledArchive(ctx context.Context, archive string) error {

@@ -10,6 +10,16 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   let firstReady = false
   let cancelBatch = false
   let bundleStatus = 'ready'
+  let cleanupStage = '停止素材传输'
+  let cancelRequestedAt = ''
+  const bundleItem = () => ({
+    id: 'bundle',
+    kind: 'project_materials',
+    status: bundleStatus,
+    stage: cleanupStage,
+    progress: 18,
+    metadata: { downloadFilename: '追梦.zip', projectBatchId: 'bundle-test', cancelRequestedAt },
+  })
   const exportStatuses = () =>
     ['one', 'two'].map((taskId) => ({
       id: taskId,
@@ -27,11 +37,12 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
       return route.fulfill({ json: exportStatuses() })
     }
     if (path.endsWith('/bundle-test/cancel')) {
-      bundleStatus = 'cancelled'
-      return route.fulfill({ json: [{ id: 'bundle', status: bundleStatus }] })
+      bundleStatus = 'cancelling'
+      cancelRequestedAt = new Date(Date.now() - 5000).toISOString()
+      return route.fulfill({ json: [bundleItem()] })
     }
     if (path === '/api/material-exports/bundle') {
-      return route.fulfill({ json: { id: 'bundle', status: bundleStatus, progress: 18 } })
+      return route.fulfill({ json: bundleItem() })
     }
     if (path === '/api/projects') {
       return route.fulfill({
@@ -39,7 +50,9 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
           {
             id: 'project',
             name: '追梦',
-            hasActiveMaterialExports: activeExports && !firstReady,
+            hasActiveMaterialExports:
+              (activeExports && !firstReady) || ['running', 'cancelling'].includes(bundleStatus),
+            hasCancelledMaterialExports: bundleStatus === 'cancelled',
             tasks: [
               { id: 'one', title: '分镜一', videoProgress: { completed: 19, total: 19 } },
               { id: 'two', title: '分镜二', videoProgress: { completed: 17, total: 19 } },
@@ -49,7 +62,11 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
       })
     }
     if (path === '/api/projects/project/material-exports' && route.request().method() === 'GET') {
-      return route.fulfill({ json: exportStatuses() })
+      return route.fulfill({
+        json: ['running', 'cancelling', 'cancelled'].includes(bundleStatus)
+          ? [...exportStatuses(), bundleItem()]
+          : exportStatuses(),
+      })
     }
     if (
       path.startsWith('/api/digital-human') ||
@@ -160,8 +177,25 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   bundleStatus = 'running'
   await page.getByRole('button', { name: '下载全部' }).click()
   await expect(page.getByRole('status')).toHaveText('正在打包 18%')
+  const cancellation = page.waitForResponse((response) =>
+    response.url().endsWith('/bundle-test/cancel'),
+  )
   await page.getByRole('button', { name: '取消', exact: true }).click()
+  expect((await cancellation).ok()).toBe(true)
+  await expect(page.getByRole('status')).toHaveText('正在取消')
+  await expect(page.getByText(/停止素材传输.*已等待 [5-9] 秒/)).toBeVisible()
+  cleanupStage = '清理 OSS 上传分片'
+  await page.reload()
+  await mount()
+  await expect(page.getByRole('status')).toHaveText('正在取消')
+  await expect(page.getByText(/清理 OSS 上传分片.*已等待 (?:[5-9]|\d{2,}) 秒/)).toBeVisible()
+  await expect(page.getByRole('button', { name: '下载全部' })).toBeDisabled()
+  bundleStatus = 'cancelled'
   await expect(page.getByRole('status')).toHaveText('已取消')
+  await page.reload()
+  await mount()
+  await expect(page.getByRole('status')).toHaveText('已取消')
+  await expect(page.getByRole('button', { name: '下载全部' })).toBeEnabled()
 
   firstReady = false
   await page.getByRole('button', { name: '导出全部' }).click()

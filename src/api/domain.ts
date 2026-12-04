@@ -385,7 +385,7 @@ export const exportProjectMaterials = (projectId: string, signal: AbortSignal) =
   )
 export const fetchProjectMaterialExports = (projectId: string, signal: AbortSignal) =>
   apiRequest<MaterialExport[]>(
-    `/projects/${projectId}/material-exports?include_active_bundle=true`,
+    `/projects/${projectId}/material-exports?include_active_bundle=true&include_cancelled_bundle=true`,
     {
       signal,
       headers: { 'X-Polling': '1' },

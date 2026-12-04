@@ -352,7 +352,9 @@ onBeforeUnmount(() => clearInterval(timer))
             <ProjectMaterialActions
               :project-id="song.id"
               :project-name="song.name"
-              :has-active-exports="song.hasActiveMaterialExports"
+              :should-restore-exports="
+                song.hasActiveMaterialExports || song.hasCancelledMaterialExports
+              "
             />
           </template>
         </div>

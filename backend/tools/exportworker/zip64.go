@@ -249,7 +249,7 @@ func appendEntry(sink *multipart, e preparedEntry, direct bool) (zipEntry, error
 	return e.zipEntry, err
 }
 
-func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit int64, progress archiveProgress, saveSize sourceSize) (string, int64, error) {
+func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit int64, progress archiveProgress, saveSize sourceSize, cancelStage func(string)) (string, int64, error) {
 	for _, item := range m.sources {
 		if !safeMember(item.Name) || len(item.Name) > math.MaxUint16 {
 			return "", 0, errors.New("invalid ZIP member name")
@@ -259,7 +259,12 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	if err != nil {
 		return "", 0, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		if errors.Is(context.Cause(ctx), errCancelRequested) && cancelStage != nil {
+			cancelStage("清除本地临时文件")
+		}
+		_ = os.RemoveAll(dir)
+	}()
 	upload, err := s.bucket.InitiateMultipartUpload(key, oss.ContentType("application/zip"), oss.WithContext(ctx))
 	if err != nil {
 		return "", 0, errors.New("OSS multipart initialization failed")
@@ -287,6 +292,9 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		cancel(nil)
 		sink.wg.Wait()
 		if !done {
+			if errors.Is(context.Cause(uploadCtx), errCancelRequested) && cancelStage != nil {
+				cancelStage("清理 OSS 上传分片")
+			}
 			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer stop()
 			if err := s.bucket.AbortMultipartUpload(upload, oss.WithContext(cleanup)); err != nil {
