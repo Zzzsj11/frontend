@@ -541,7 +541,7 @@ onBeforeUnmount(() => clearInterval(timer))
 }
 .song-folder {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   color: var(--text-secondary);
   border-radius: var(--radius-sm);
@@ -566,11 +566,12 @@ onBeforeUnmount(() => clearInterval(timer))
   font-family: inherit;
 }
 .song-folder > .project-material-actions {
-  grid-column: 2;
-  grid-row: 1;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  padding-inline: 8px;
 }
 .song-folder > .row-actions {
-  grid-column: 3;
+  grid-column: 2;
   grid-row: 1;
 }
 .song-folder > .rename-input {
@@ -841,18 +842,6 @@ onBeforeUnmount(() => clearInterval(timer))
 }
 
 @container (max-width: 310px) {
-  .song-folder {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .song-folder > .row-actions {
-    grid-column: 2;
-  }
-  .song-folder > .project-material-actions {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    justify-content: flex-end;
-    padding-inline: 8px;
-  }
   .task-main {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;

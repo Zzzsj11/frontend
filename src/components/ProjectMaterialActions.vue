@@ -5,6 +5,7 @@ import { currentSession } from '../api/client'
 import type { MaterialExport } from '../types'
 import { ApiError, reportApiError } from '../errorBus'
 import { confirmDialog } from '../composables/useConfirmDialog'
+import AppIcon from './AppIcon.vue'
 import { useProjectStore } from '../stores/project'
 import { abortableSleep } from '../utils/generationPoller'
 
@@ -18,6 +19,7 @@ const store = useProjectStore()
 const lifetime = new AbortController()
 const busy = ref(false)
 const status = ref('')
+const cancellationNoticeKey = ref<string | null>(null)
 const batchId = ref('')
 const waitingForQueue = ref(false)
 const submitting = ref(false)
@@ -44,6 +46,24 @@ const isActive = (item: MaterialExport) => ['queued', 'running', 'cancelling'].i
 const canCancel = computed(
   () => busy.value && (submitting.value || waitingForQueue.value || !!batchId.value),
 )
+
+function showCancellationNotice(item?: MaterialExport, completed = 0) {
+  const id = item?.metadata?.projectBatchId || item?.id
+  const key = id ? `mv_project_export_cancelled_${props.projectId}_${id}` : ''
+  cancellationNoticeKey.value = key
+  status.value =
+    key && sessionStorage.getItem(key) === 'hidden'
+      ? ''
+      : completed
+        ? `已取消，保留 ${completed} 个已导出子项目`
+        : '已取消'
+}
+
+function dismissCancellationNotice() {
+  if (cancellationNoticeKey.value) sessionStorage.setItem(cancellationNoticeKey.value, 'hidden')
+  cancellationNoticeKey.value = null
+  status.value = ''
+}
 
 function updateChildren(items: MaterialExport[]) {
   for (const item of items) {
@@ -81,7 +101,7 @@ function cancelOperation() {
   cancelling.value = true
   status.value = '正在取消'
   if (waitingForQueue.value) {
-    status.value = '已取消'
+    showCancellationNotice()
     operation?.abort()
   } else if (batchId.value) {
     void requestCancellation()
@@ -100,8 +120,9 @@ async function watchExports(items: MaterialExport[], signal: AbortSignal) {
     updateCleanupDetails(tracked.find((item) => item.status === 'cancelling'))
     const completed = tracked.filter((item) => item.status === 'ready').length
     if (!tracked.some(isActive)) {
-      if (tracked.some((item) => item.status === 'cancelled')) {
-        status.value = completed ? `已取消，保留 ${completed} 个已导出子项目` : '已取消'
+      const cancelled = tracked.find((item) => item.status === 'cancelled')
+      if (cancelled) {
+        showCancellationNotice(cancelled, completed)
         return
       }
       const failed = tracked.find((item) => item.status !== 'ready')
@@ -137,7 +158,7 @@ async function waitForQueue<T>(submit: () => Promise<T>, signal: AbortSignal): P
       if (!(error instanceof ApiError) || error.status !== 429) throw error
       retryDelay = Math.max(retryDelay, error.retryAfterMs ?? 0)
       if (cancelling.value) {
-        status.value = '已取消'
+        showCancellationNotice()
         operation?.abort()
         signal.throwIfAborted()
       }
@@ -180,7 +201,7 @@ async function watchBundle(item: MaterialExport, signal: AbortSignal, handOffDow
   }
   await cancellationRequest
   if (item.status === 'cancelled') {
-    status.value = '已取消'
+    showCancellationNotice(item)
     return
   }
   if (item.status !== 'ready') throw new Error(item.error || '主项目素材包打包失败')
@@ -206,6 +227,7 @@ async function run(action: 'export' | 'download', restored?: MaterialExport[]) {
   if (busy.value) return
   busy.value = true
   status.value = ''
+  cancellationNoticeKey.value = null
   operation = new AbortController()
   const signal = AbortSignal.any([lifetime.signal, currentSession(), operation.signal])
   try {
@@ -265,7 +287,14 @@ onMounted(async () => {
     const children = items.filter((item) => item.kind !== 'project_materials')
     if (bundle) await run('download', [bundle])
     else if (children.some(isActive)) await run('export', children)
-    else if (items.some((item) => item.status === 'cancelled')) status.value = '已取消'
+    else {
+      const latestCancelled = items
+        .filter((item) => item.status === 'cancelled')
+        .sort(
+          (left, right) => (Date.parse(right.updatedAt) || 0) - (Date.parse(left.updatedAt) || 0),
+        )[0]
+      if (latestCancelled) showCancellationNotice(latestCancelled)
+    }
   } catch (error) {
     if (!signal.aborted) reportApiError(error, '恢复导出进度失败')
   }
@@ -275,40 +304,78 @@ onBeforeUnmount(() => lifetime.abort())
 </script>
 
 <template>
-  <span class="project-material-actions">
-    <span v-if="status" class="operation-status" role="status">{{ status }}</span>
-    <button
-      v-if="canCancel"
-      type="button"
-      class="cancel-action"
-      :disabled="cancelling"
-      @click.stop="cancelOperation"
-    >
-      取消
-    </button>
-    <button type="button" :disabled="busy" @click.stop="run('export')">导出全部</button>
-    <button type="button" :disabled="busy" @click.stop="run('download')">下载全部</button>
-    <small v-if="cleanupStage || cleanupStartedAt" class="cleanup-detail">
-      {{ cleanupStage }}
-      <span v-if="cleanupStartedAt"
-        >{{ cleanupStage ? ' · ' : '' }}已等待 {{ cleanupElapsed }} 秒</span
+  <div class="project-material-actions">
+    <div v-if="status || cleanupStage || cleanupStartedAt" class="operation-details">
+      <div v-if="status" class="operation-message">
+        <span role="status">{{ status }}</span>
+        <button
+          v-if="cancellationNoticeKey !== null"
+          class="dismiss-notice"
+          type="button"
+          aria-label="关闭取消提示"
+          title="关闭取消提示"
+          @click.stop="dismissCancellationNotice"
+        >
+          <AppIcon name="close" :size="12" />
+        </button>
+      </div>
+      <small v-if="cleanupStage || cleanupStartedAt" class="cleanup-detail">
+        {{ cleanupStage }}
+        <span v-if="cleanupStartedAt">
+          {{ cleanupStage ? ' · ' : '' }}已等待 {{ cleanupElapsed }} 秒
+        </span>
+      </small>
+    </div>
+    <div class="operation-buttons">
+      <button
+        v-if="canCancel"
+        type="button"
+        class="cancel-action"
+        :disabled="cancelling"
+        @click.stop="cancelOperation"
       >
-    </small>
-  </span>
+        取消
+      </button>
+      <button type="button" :disabled="busy" @click.stop="run('export')">导出全部</button>
+      <button type="button" :disabled="busy" @click.stop="run('download')">下载全部</button>
+    </div>
+  </div>
 </template>
 
 <style scoped>
 .project-material-actions {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
+  min-width: 0;
 }
-.cleanup-detail {
-  flex-basis: 100%;
-  text-align: end;
+.operation-details {
+  display: grid;
+  gap: 2px;
+  padding-block: 2px;
   color: var(--text-secondary);
   font-size: var(--font-sm);
+  overflow-wrap: anywhere;
+}
+.operation-message {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+}
+button.dismiss-notice {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+.cleanup-detail {
+  font-size: inherit;
+}
+.operation-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
 }
 button {
   border: 0;
@@ -329,16 +396,5 @@ button:focus-visible {
 button:disabled {
   opacity: 0.55;
   cursor: wait;
-}
-.operation-status {
-  margin-inline-end: auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  font-size: var(--font-sm);
-  padding: 2px 4px;
-  pointer-events: none;
 }
 </style>
