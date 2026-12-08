@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, toRef } from 'vue'
+import { useElapsedClock } from '../composables/useElapsedClock'
 const props = defineProps<{ phase?: string; submittedAt?: string; hasAssets: boolean }>()
 const labels: Record<string, string> = {
   queued: '等待提交',
@@ -11,14 +12,7 @@ const labels: Record<string, string> = {
   auto_reconciling: '正在查询原视频工单',
   manual_review: '待人工核对，请联系开发人员，不能重新生成',
 }
-const now = ref(Date.now())
-let timer: ReturnType<typeof setInterval> | undefined
-onMounted(() => {
-  timer = setInterval(() => {
-    now.value = Date.now()
-  }, 1000)
-})
-onUnmounted(() => clearInterval(timer))
+const now = useElapsedClock(toRef(props, 'submittedAt'))
 const elapsed = computed(() => {
   const start = Date.parse(props.submittedAt || '')
   if (!Number.isFinite(start)) return ''

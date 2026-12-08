@@ -384,6 +384,9 @@ async def _poll_until_complete(job: Any, scheduler: PlatformPolling | None) -> d
             "ARCHIVING": "archiving",
             "SUCCEEDED": "archiving",
         }.get(data["status"], "reconciling")
+        billing = data.get("billing") or {}
+        if new_phase == "provider_running" and billing.get("provider_status") == "succeeded" and billing.get("delivery_status") == "pending":
+            new_phase = "archiving"
         review = data.get("asset_review") or {}
         if review.get("status") == "reviewing":
             new_phase = "reviewing_assets"

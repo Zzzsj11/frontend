@@ -266,6 +266,25 @@ async def test_resume_uses_original_job_without_creation(configured, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_poll_reports_archive_after_supplier_finished(configured, monkeypatch):
+    reports = []
+    job = Job(id="delivery-phase", kind="video", provider_task_id="original-id", user_id="owner")
+
+    async def report(job, progress):
+        reports.append(job.phase)
+
+    pending = {"status": "RUNNING", "billing": {"provider_status": "succeeded", "delivery_status": "pending"}}
+    query = AsyncMock(side_effect=[{"status": "RUNNING"}, pending, {**pending, "asset_review": {"status": "reviewing"}}, {"status": "SUCCEEDED"}])
+    monkeypatch.setattr(aio, "query_task", query)
+    monkeypatch.setattr(aio, "store_result", AsyncMock(return_value={"urls": ["synthetic"]}))
+    monkeypatch.setattr(jobs, "update_progress", report)
+    monkeypatch.setattr(jobs, "record_provider_response", AsyncMock())
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    assert await aio.resume(job) == {"urls": ["synthetic"]}
+    assert reports == ["provider_running", "archiving", "reviewing_assets", "archiving"]
+
+
+@pytest.mark.asyncio
 async def test_seedance_uses_public_original_images_without_private_review(configured, monkeypatch):
     from app.providers import ProviderError
 
