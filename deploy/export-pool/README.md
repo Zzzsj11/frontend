@@ -25,3 +25,11 @@ MV 的 Go 导出进程持有现有工单和续租权，通过双向 TLS 提交�
 节点切换时先排空旧 DaemonSet 任务并移除其节点标签，确认旧 Pod 退出、候选镜像已导入，再设置 mv-job-pool=enabled。回滚时先停止提交并排空 Job，再切回旧节点标签和调用配置。单节点 Job 限额沿用 500m CPU / 256MiB，平台进程和调用方限额见上文。
 
 在各节点为 mv-package-k3s.service 安装额外的 ExecStartPre，执行 job-ports.sh 加本机私网 IP。该规则将 etcd 对等端口和 Docker 转发的接收端口限制在四台主机。首次发布在开放接收端口之前执行一次。升级前备份当前 SQLite 数据库、server token 和配置；首个 Server 用 cluster-init 转换为嵌入式 etcd，然后逐台将两个 Agent 加为 Server，使用 server token、相同的集群参数和独立的节点地址。确认三个成员健康后保存 etcd 快照。
+
+### MV 调用方汇总
+
+Job 模式下，调用方在创建本批取件 Job 前为每个子 ZIP 在临时盘预分配真实磁盘块。每批至多与执行槽数相同，所有主项目共享该文件系统的可用空间。优先使用工单中的归档大小，旧工单通过同环境 OSS 元数据补取。磁盘可用空间不足时页面显示“等待临时磁盘空间”，释放后自动继续。临时文件在打开后即解除目录链接，调用方退出时内核自动释放。Linux 每写入 16 MiB 同步该段并提示内核回收干净缓存。
+
+`EXPORT_TEMP_RESERVE_MB` 是所有预分配后仍须保留的可用空间，默认 1024 MiB。接收和最终 OSS 上传分别使用调用方全局共享的限速器，`EXPORT_BUNDLE_RECEIVE_MIB_S` 和 `EXPORT_BUNDLE_UPLOAD_MIB_S` 默认均为 64 MiB/s，单项配置为 0 可关闭对应限速。执行节点的素材读取限额仍然独立生效。
+
+多个主项目的汇总工单可同时领取，领取仍按全局空余槽数执行；素材打包保留原有主项目顺序。等待磁盘的批次不创建子 ZIP 的 Job。

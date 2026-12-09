@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -24,6 +25,7 @@ const fixedPartBuffers = 8
 const sourceLimit = 500 << 20
 
 type storage struct {
+	bundleIO               *bundleIO
 	jobs                   *jobRunner
 	pool                   *nodePool
 	bucket                 *oss.Bucket
@@ -153,6 +155,8 @@ func (s storage) getOnce(ctx context.Context, raw string) (*http.Response, error
 }
 
 type multipart struct {
+	uploadStart  sync.Once
+	bundleIO     *bundleIO
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
 	bucket       *oss.Bucket
@@ -198,6 +202,10 @@ func (m *multipart) submitReader(body io.Reader, size int64, release func()) err
 	go func() {
 		defer m.wg.Done()
 		defer func() { release(); <-m.slots }()
+		if m.bundleIO != nil {
+			m.uploadStart.Do(func() { log.Print("bundle OSS upload started") })
+			body = limitedReader(m.ctx, body, m.bundleIO.upload)
+		}
 		uploaded, err := m.bucket.UploadPart(m.upload, body, size, number, oss.WithContext(m.ctx))
 		if err != nil || uploaded.ETag == "" {
 			m.cancel(fmt.Errorf("OSS part %d failed", number))

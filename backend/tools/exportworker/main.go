@@ -72,6 +72,10 @@ func run() error {
 	}
 	if store.jobs != nil {
 		defer store.jobs.close()
+		store.bundleIO, err = newBundleIO()
+		if err != nil {
+			return err
+		}
 	} else {
 		store.pool, err = loadNodePool()
 		if err != nil {

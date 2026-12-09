@@ -78,18 +78,24 @@ func TestInterruptedChildTransferUsesOneJobAndOneByteBudget(t *testing.T) {
 	defer server.Close()
 	runner.api = server.Client()
 	runner.cfg = jobConfig{APIs: []string{server.URL}, Slots: 2}
-	s := storage{jobs: runner}
+	s := storage{jobs: runner, bundleIO: &bundleIO{}}
 	budget := &downloadBudget{limit: int64(2 * len(content))}
 	dir := t.TempDir()
 	for _, name := range []string{"completed.zip", "broken.zip"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		result := s.prepareJobEntry(ctx, source{Name: name, URL: "https://example.org/" + name}, 1024, dir, budget)
+		item := source{Name: name, URL: "https://example.org/" + name, Bytes: int64(len(content))}
+		files, err := s.bundleIO.tryReserve(dir, []source{item})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := s.prepareJobEntry(ctx, item, 1024, files[0], budget)
 		cancel()
 		if result.err != nil {
 			t.Fatal(result.err)
 		}
 		got, err := io.ReadAll(result.body.file)
 		result.body.close()
+		files.close()
 		if err != nil || !bytes.Equal(content, got) {
 			t.Fatal("incorrect child ZIP")
 		}

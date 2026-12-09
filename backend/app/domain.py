@@ -3506,12 +3506,17 @@ async def create_project_material_bundle(project_id: str, user: CurrentUser, db:
             row.deleted_at = utcnow()
 
     await check_material_export_queue(db, user.id)
+    members = project_zip_members(inputs)
+    for member, task in zip(members, tasks, strict=True):
+        size = latest[task.id].archive_size
+        if size and size > 0:
+            member["bytes"] = size
     entry = exports(
         id=uid("export"),
         user_id=user.id,
         project_task_id=tasks[0].id,
         export_kind="project_materials",
-        input_snapshot={"exportIds": ids, "taskIds": sorted(latest), "members": project_zip_members(inputs)},
+        input_snapshot={"exportIds": ids, "taskIds": sorted(latest), "members": members},
         result_metadata={"downloadFilename": filename, "projectBatchId": uid("batch")},
     )
     db.add(entry)

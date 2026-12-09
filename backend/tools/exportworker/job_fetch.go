@@ -26,7 +26,7 @@ func (w *zipBudget) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
-func (s storage) prepareJobEntry(ctx context.Context, item source, limit int64, dir string, budget *downloadBudget) (entry preparedEntry) {
+func (s storage) prepareJobEntry(ctx context.Context, item source, limit int64, file *os.File, budget *downloadBudget) (entry preparedEntry) {
 	var high int64
 	err := s.jobs.execute(ctx, "fetch", func(ctx context.Context, c *jobConn) error {
 		signed, err := s.poolSource(item)
@@ -43,20 +43,23 @@ func (s storage) prepareJobEntry(ctx context.Context, item source, limit int64, 
 		if header.Length <= 0 || header.Length > limit || (item.Bytes > 0 && item.Bytes != header.Length) {
 			return localJobError(errors.New("unexpected ZIP length"))
 		}
-		file, err := os.CreateTemp(dir, "child-zip-")
-		if err != nil {
+		if _, err = file.Seek(0, io.SeekStart); err != nil {
 			return localJobError(err)
 		}
-		body := &entryBody{file: file}
-		defer func() {
-			if entry.body == nil {
-				body.close()
-			}
-		}()
+		body := &entryBody{file: file, borrowed: true}
 		checksum := crc32.NewIEEE()
 		counter := zipBudget{budget: budget, high: &high}
-		if _, err = io.CopyN(io.MultiWriter(file, checksum, &counter), timedStream{c}, header.Length); err != nil {
-			return err
+		stream := limitedReader(ctx, timedStream{c}, s.bundleIO.receive)
+		writer := io.MultiWriter(file, checksum, &counter)
+		for offset := int64(0); offset < header.Length; {
+			chunk := min(int64(partSize), header.Length-offset)
+			if _, err = io.CopyN(writer, stream, chunk); err != nil {
+				return err
+			}
+			if err = flushSpool(file, offset, chunk); err != nil {
+				return localJobError(err)
+			}
+			offset += chunk
 		}
 		if _, err = body.rewind(); err != nil {
 			return localJobError(err)

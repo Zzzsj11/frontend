@@ -107,6 +107,7 @@ type entryBody struct {
 	reserved int64
 	data     bytes.Buffer
 	file     *os.File
+	borrowed bool
 }
 
 func (b *entryBody) Write(data []byte) (int, error) {
@@ -137,7 +138,7 @@ func (b *entryBody) releaseMemory() {
 
 func (b *entryBody) close() {
 	b.releaseMemory()
-	if b.file != nil {
+	if b.file != nil && !b.borrowed {
 		_ = b.file.Close()
 		_ = os.Remove(b.file.Name())
 	}
@@ -178,9 +179,7 @@ type preparedEntry struct {
 }
 
 func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir string, memory *semaphore.Weighted, budget *downloadBudget) (entry preparedEntry) {
-	if s.jobs != nil {
-		return s.prepareJobEntry(ctx, item, limit, dir, budget)
-	}
+
 	var response *http.Response
 	var err error
 	if s.pool != nil {
@@ -241,6 +240,9 @@ func appendEntry(sink *multipart, e preparedEntry, direct bool) (zipEntry, error
 	var body io.Reader = bytes.NewReader(e.body.data.Bytes())
 	if e.body.file != nil {
 		body = e.body.file
+		if e.body.borrowed {
+			body = &spoolReader{file: e.body.file}
+		}
 	}
 	reader := io.MultiReader(bytes.NewReader(header), body)
 	if direct && size >= minMultipartPart && size <= directPartLimit && (len(sink.pending) == 0 || len(sink.pending) >= minMultipartPart) {
@@ -275,13 +277,22 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		}
 		_ = os.RemoveAll(dir)
 	}()
+	if s.bundleIO != nil && m.bundle {
+		if err := s.bundleSizes(ctx, m.sources, limit); err != nil {
+			return "", 0, err
+		}
+	}
 	upload, err := s.bucket.InitiateMultipartUpload(key, oss.ContentType("application/zip"), oss.WithContext(ctx))
 	if err != nil {
 		return "", 0, errors.New("OSS multipart initialization failed")
 	}
 	uploadCtx, cancel := context.WithCancelCause(ctx)
-	buffers := make(chan []byte, fixedPartBuffers)
-	for range fixedPartBuffers {
+	bufferCount := fixedPartBuffers
+	if s.bundleIO != nil && m.bundle {
+		bufferCount = 2
+	}
+	buffers := make(chan []byte, bufferCount)
+	for range bufferCount {
 		buffers <- nil // Reserve a slot now and allocate its buffer on first use.
 	}
 	sourceCap := min(int64(sourceLimit), limit)
@@ -297,6 +308,9 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		}
 	}
 	sink := &multipart{progress: tracker, ctx: uploadCtx, cancel: cancel, bucket: s.bucket, upload: upload, limit: limit, slots: make(chan struct{}, sourcesPerGroup), buffers: buffers}
+	if m.bundle {
+		sink.bundleIO = s.bundleIO
+	}
 	done, completing := false, false
 	defer func() {
 		cancel(nil)
@@ -345,11 +359,26 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	for first := 0; first < len(m.sources); first += groupSize {
 		last := min(first+groupSize, len(m.sources))
 		groupErr := func() error {
+			var files spoolFiles
+			if s.jobs != nil {
+				var err error
+				files, err = s.bundleIO.reserve(uploadCtx, dir, m.sources[first:last], tracker)
+				if err != nil {
+					return err
+				}
+				defer files.close()
+				defer sink.wg.Wait()
+			}
 			pending := make([]chan preparedEntry, last-first)
 			for n, item := range m.sources[first:last] {
 				pending[n] = make(chan preparedEntry, 1)
 				go func(out chan preparedEntry) {
-					entry := s.prepareEntry(uploadCtx, item, sourceCap, dir, memory, budget)
+					var entry preparedEntry
+					if files != nil {
+						entry = s.prepareJobEntry(uploadCtx, item, sourceCap, files[n], budget)
+					} else {
+						entry = s.prepareEntry(uploadCtx, item, sourceCap, dir, memory, budget)
+					}
 					if entry.err != nil {
 						cancel(entry.err)
 					} else {
@@ -458,6 +487,9 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		return "", 0, errors.New("OSS multipart completion failed")
 	}
 	done = true
+	if sink.bundleIO != nil {
+		log.Print("bundle OSS upload completed")
+	}
 	address := url.URL{Scheme: "https", Host: s.host, Path: "/" + key}
 	return address.String(), sink.total, nil
 }
