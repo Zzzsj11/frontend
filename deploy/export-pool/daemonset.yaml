@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: mv-package
+  namespace: mv-package
+spec:
+  selector:
+    matchLabels:
+      app: mv-package
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  template:
+    metadata:
+      labels:
+        app: mv-package
+    spec:
+      nodeSelector:
+        mv-package: enabled
+      hostNetwork: true
+      dnsPolicy: Default
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: mvagent-local/mv-agent-backend:RELEASE_VERSION
+          imagePullPolicy: Never
+          command: [/usr/local/bin/mv-export-worker, node]
+          env:
+            - name: EXPORT_BIND_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: GOMEMLIMIT
+              value: 160MiB
+            - name: GOMAXPROCS
+              value: '1'
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: identity
+              mountPath: /pool
+              readOnly: true
+      volumes:
+        - name: identity
+          secret:
+            secretName: mv-package-node

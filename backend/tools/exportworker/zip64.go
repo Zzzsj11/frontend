@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -177,7 +178,13 @@ type preparedEntry struct {
 }
 
 func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir string, memory *semaphore.Weighted, budget *downloadBudget) (entry preparedEntry) {
-	response, err := s.get(ctx, item.URL)
+	var response *http.Response
+	var err error
+	if s.pool != nil {
+		response, err = s.fetchArchive(ctx, item, limit)
+	} else {
+		response, err = s.get(ctx, item.URL)
+	}
 	if err != nil {
 		return preparedEntry{err: err}
 	}
@@ -310,7 +317,13 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 			}
 		}
 	}()
-	memory := semaphore.NewWeighted(entryMemoryLimit)
+	groupSize := sourcesPerGroup
+	var memoryLimit int64 = entryMemoryLimit
+	if s.pool != nil {
+		groupSize = len(s.pool.endpoints)
+		memoryLimit = 64 << 20
+	}
+	memory := semaphore.NewWeighted(memoryLimit)
 	budget := &downloadBudget{limit: limit, progress: tracker}
 	reportCtx, stopReports := context.WithCancel(uploadCtx)
 	reportDone := make(chan struct{})
@@ -326,8 +339,8 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	// Keep room for any fixed-size parts as well as entry-aligned parts.
 	direct := (limit+partSize-1)/partSize+int64(len(m.sources))+1 <= maxMultipartParts
 	entries := make([]zipEntry, 0, len(m.sources)+1)
-	for first := 0; first < len(m.sources); first += sourcesPerGroup {
-		last := min(first+sourcesPerGroup, len(m.sources))
+	for first := 0; first < len(m.sources); first += groupSize {
+		last := min(first+groupSize, len(m.sources))
 		groupErr := func() error {
 			pending := make([]chan preparedEntry, last-first)
 			for n, item := range m.sources[first:last] {

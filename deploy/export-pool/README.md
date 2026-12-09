@@ -1,0 +1,17 @@
+# 内网打包节点
+
+MV 的 Go 导出进程持有现有工单和续租权，通过双向 TLS 提交素材地址、条目名称和 Markdown。节点流式生成 ZIP，使用限本次对象和上传 ID 的签名 URL 直接上传各分片。MV 校验完成回执、提交 OSS 分片并发布原有进度与下载地址。下载全部时每个已就绪的 ZIP 经一个节点返回给调用方，由调用方顺序组装主包并上传。节点无需长期存储密钥和业务数据库连接。
+
+## 发布配置
+
+使用测试验收通过的版本化后端镜像，将它导入各节点的容器运行时。创建命名空间 mv-package，并仅给获准的节点设置标签 mv-package=enabled。将 daemonset.yaml 的 RELEASE_VERSION 替换成实际镜像标签。宿主机私网 IP 的 TCP 9443 只向两台 MV 调用方开放，Pod 使用节点的主机 IP 监听。DaemonSet 与进程内共用的单槽限制同时覆盖打包和归集。镜像更新前从两个调用方的端点列表移除节点并等在途任务排空。
+
+命名空间 Secret mv-package-node 挂载 ca.crt、tls.crt、tls.key 和 callers.json。使用专用 CA，服务端证书含 DNS SAN mv-export-node 及 serverAuth，客户端证书含环境独立的 CN 和 clientAuth。callers.json 把各获准 CN 映射至 BucketHost（当前环境的桶级 OSS 内网域名）和 Prefix（如 mv/test/media）。私钥和签名 URL 禁止入库或写日志。首次仅配置测试身份。
+
+调用方从部署目录 .deployment/export-pool-client 只读挂载 ca.crt、tls.crt、tls.key、endpoints。endpoints 是逗号分隔的私网 HTTPS 节点地址（1 至 4 个）。进程从端点数确定本环境的领取上限；各节点独立拒绝额外的执行请求。删除 endpoints 并排空重启调用方可恢复原有单机执行。恢复旧单机模式前同步恢复旧的内存预算。
+
+按宿主机汇总设置硬限额。打包节点 500m CPU、256MiB 内存。MV 调用方设置 EXPORT_CALLER_CPUS=0.50 和 EXPORT_CALLER_MEMORY=640M。在业务宿主机自建 K3s 时，控制面与运行时合计上限 1 核、1152MiB，核查 cgroup 和各组件实际归属。调用方汇总阶段使用临时磁盘，需预留最大允许汇总包的工作空间。定期检查临时文件、OSS 中断分片、证书剩余有效期、原业务延迟与网卡饱和度。
+
+## 验收
+
+以同一主项目内现有素材做单机、测试双机、正式四机分阶段验收。记录各工单执行节点、每节点网卡流量、容器峰值、进度和归档内容。第 5 单在前 4 单占满时等待。下载全部须对比每个归集成员与原 ZIP 内容，再检查取消、刷新、节点失联和证书隔离。正式晋级沿用 docs/DEPLOYMENT.md 的收据与镜像核验流程。

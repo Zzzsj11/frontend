@@ -24,6 +24,7 @@ const fixedPartBuffers = 8
 const sourceLimit = 500 << 20
 
 type storage struct {
+	pool                   *nodePool
 	bucket                 *oss.Bucket
 	client, public         *http.Client
 	host, internal, prefix string

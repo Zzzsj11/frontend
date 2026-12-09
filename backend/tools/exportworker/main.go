@@ -23,6 +23,9 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "node" {
+		return runNode()
+	}
 	if err := loadSecrets(); err != nil {
 		return err
 	}
@@ -57,6 +60,14 @@ func run() error {
 	store, err := newStorage(c)
 	if err != nil {
 		return errors.New("unable to initialize OSS")
+	}
+	store.pool, err = loadNodePool()
+	if err != nil {
+		return err
+	}
+	if store.pool != nil {
+		c.slots = len(store.pool.endpoints)
+		c.workers = c.slots
 	}
 	var suffix [8]byte
 	if _, err = rand.Read(suffix[:]); err != nil {
@@ -236,14 +247,19 @@ func process(ctx context.Context, r repository, store storage, c config, j job) 
 	if err = r.progress(ctx, j, 5, 0, len(m.sources), 0, 0, "正在整理视频脚本与素材"); err != nil {
 		return "", 0, err
 	}
-	return store.buildArchive(ctx, key, m, c.limit, func(snapshot archiveSnapshot) error {
+	report := func(snapshot archiveSnapshot) error {
 		percent, stage := snapshot.display(len(m.sources))
 		return r.progress(ctx, j, percent, snapshot.count, len(m.sources), snapshot.read, snapshot.archiveSize, stage)
-	}, func(item source, size int64) error {
+	}
+	saveSize := func(item source, size int64) error {
 		_, err := r.db.Exec(ctx, `UPDATE digital_humans SET avatar_file_size=$4,updated_at=now() WHERE id=$1 AND user_id=$2 AND avatar_url=$3
    AND scope='private' AND deleted_at IS NULL AND avatar_file_size IS NULL`, item.ID, j.User, item.URL, size)
 		return err
-	}, func(stage string) {
+	}
+	if store.pool != nil && !m.bundle {
+		return store.pooledArchive(ctx, key, m, c.limit, report, saveSize)
+	}
+	return store.buildArchive(ctx, key, m, c.limit, report, saveSize, func(stage string) {
 		r.reportCancellationStage(j, stage)
 	})
 }
