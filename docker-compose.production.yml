@@ -74,6 +74,8 @@ services:
           memory: 1G
   worker-export:
     <<: *video-worker
+    ports:
+      - "${EXPORT_JOB_BIND_IP:-127.0.0.1}:9445:9445"
     volumes:
       - ./.deployment/export-pool-client:/run/export-pool:ro
     deploy:

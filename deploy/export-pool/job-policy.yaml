@@ -1,0 +1,82 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mv-export-TIER
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+  matchConditions:
+    - name: export-submitter
+      expression: "request.userInfo.username == 'mv-export-TIER-submitter'"
+  variables:
+    - name: p
+      expression: object.spec.template.spec
+    - name: c
+      expression: variables.p.containers[0]
+  validations:
+    - expression: >-
+        request.namespace == 'mv-export-TIER' &&
+        variables.p.containers.size() == 1 && variables.c.image == 'IMAGE' &&
+        variables.c.command == ['/usr/local/bin/mv-export-worker','job'] &&
+        (!has(variables.c.args) || variables.c.args.size() == 0) &&
+        !has(variables.c.lifecycle) && !has(variables.c.livenessProbe) &&
+        !has(variables.c.readinessProbe) && !has(variables.c.startupProbe) &&
+        (!has(variables.p.initContainers) || variables.p.initContainers.size() == 0)
+      message: Only the verified one-shot export worker is allowed
+    - expression: >-
+        variables.p.hostNetwork && (!has(variables.p.hostPID) || !variables.p.hostPID) &&
+        (!has(variables.p.hostIPC) || !variables.p.hostIPC) &&
+        has(variables.p.automountServiceAccountToken) && !variables.p.automountServiceAccountToken &&
+        (!has(variables.p.runtimeClassName) || variables.p.runtimeClassName == '') &&
+        (!has(variables.p.nodeName) || variables.p.nodeName == '') &&
+        (!has(variables.p.imagePullSecrets) || variables.p.imagePullSecrets.size() == 0) &&
+        (!has(variables.p.serviceAccountName) || variables.p.serviceAccountName in ['', 'default']) &&
+        variables.p.volumes.size() == 1 && has(variables.p.volumes[0].secret) &&
+        variables.p.volumes[0].secret.secretName == 'mv-job-identity' &&
+        variables.c.volumeMounts.size() == 1 && variables.c.volumeMounts[0].mountPath == '/job-identity' &&
+        variables.c.volumeMounts[0].readOnly
+      message: The export worker can only mount its environment's transfer identity
+    - expression: >-
+        variables.p.securityContext.runAsNonRoot && variables.p.securityContext.runAsUser == 10001 &&
+        variables.p.securityContext.runAsGroup == 10001 &&
+        variables.p.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        (!has(variables.p.securityContext.sysctls) || variables.p.securityContext.sysctls.size() == 0) &&
+        !has(variables.c.securityContext.runAsUser) &&
+        !has(variables.c.securityContext.seccompProfile) &&
+        (!has(variables.c.securityContext.privileged) || !variables.c.securityContext.privileged) &&
+        !variables.c.securityContext.allowPrivilegeEscalation && variables.c.securityContext.readOnlyRootFilesystem &&
+        variables.c.securityContext.capabilities.drop == ['ALL'] &&
+        (!has(variables.c.securityContext.capabilities.add) || variables.c.securityContext.capabilities.add.size() == 0)
+      message: The export worker must retain its unprivileged execution profile
+    - expression: >-
+        variables.p.nodeSelector['mv-job-pool'] == 'enabled' &&
+        variables.c.resources.limits['cpu'] == '500m' &&
+        variables.c.resources.limits['memory'] == '256Mi' &&
+        variables.p.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution.exists(t,
+          t.topologyKey == 'kubernetes.io/hostname' && has(t.namespaceSelector) &&
+          t.labelSelector.matchLabels['app'] == 'mv-export-job') &&
+        object.spec.template.metadata.labels['app'] == 'mv-export-job'
+      message: Keep the shared physical slot and per-worker budget
+    - expression: >-
+        (!has(variables.c.envFrom) || variables.c.envFrom.size() == 0) &&
+        variables.c.env.size() == 6 && variables.c.env.all(e,
+          (e.name == 'MV_JOB_RECEIVER' && e.value == 'RECEIVER') ||
+          (e.name == 'MV_JOB_NAME' && e.value == object.metadata.name) ||
+          (e.name == 'MV_POD_UID' && e.valueFrom.fieldRef.fieldPath == 'metadata.uid') ||
+          (e.name == 'MV_NODE_NAME' && e.valueFrom.fieldRef.fieldPath == 'spec.nodeName') ||
+          (e.name == 'GOMEMLIMIT' && e.value == '160MiB') ||
+          (e.name == 'GOMAXPROCS' && e.value == '1'))
+      message: The Pod must connect back to its own MV receiver
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mv-export-TIER
+spec:
+  policyName: mv-export-TIER
+  validationActions: [Deny]

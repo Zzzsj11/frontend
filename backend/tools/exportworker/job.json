@@ -1,0 +1,28 @@
+{
+  "apiVersion":"batch/v1","kind":"Job",
+  "metadata":{"name":"{{.Name}}","labels":{"app":"mv-export-job","operation":"{{.Operation}}"}},
+  "spec":{"backoffLimit":5,"activeDeadlineSeconds":18000,"ttlSecondsAfterFinished":600,
+    "template":{"metadata":{"labels":{"app":"mv-export-job"}},"spec":{
+      "restartPolicy":"Never","hostNetwork":true,"dnsPolicy":"Default",
+      "automountServiceAccountToken":false,"terminationGracePeriodSeconds":5,
+      "nodeSelector":{"mv-job-pool":"enabled"},
+      "affinity":{"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{
+        "labelSelector":{"matchLabels":{"app":"mv-export-job"}},"namespaceSelector":{},"topologyKey":"kubernetes.io/hostname"
+      }]}},
+      "tolerations":[
+        {"key":"node.kubernetes.io/not-ready","effect":"NoExecute","operator":"Exists","tolerationSeconds":5},
+        {"key":"node.kubernetes.io/unreachable","effect":"NoExecute","operator":"Exists","tolerationSeconds":5}
+      ],
+      "securityContext":{"runAsNonRoot":true,"runAsUser":10001,"runAsGroup":10001,"seccompProfile":{"type":"RuntimeDefault"}},
+      "containers":[{"name":"export","image":"{{.Image}}","imagePullPolicy":"Never","command":["/usr/local/bin/mv-export-worker","job"],
+        "env":[{"name":"MV_JOB_NAME","value":"{{.Name}}"},{"name":"MV_JOB_RECEIVER","value":"{{.Receiver}}"},
+          {"name":"MV_POD_UID","valueFrom":{"fieldRef":{"fieldPath":"metadata.uid"}}},
+          {"name":"MV_NODE_NAME","valueFrom":{"fieldRef":{"fieldPath":"spec.nodeName"}}},
+          {"name":"GOMEMLIMIT","value":"160MiB"},{"name":"GOMAXPROCS","value":"1"}],
+        "resources":{"requests":{"cpu":"100m","memory":"64Mi"},"limits":{"cpu":"500m","memory":"256Mi"}},
+        "securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},
+        "volumeMounts":[{"name":"identity","mountPath":"/job-identity","readOnly":true}]
+      }],"volumes":[{"name":"identity","secret":{"secretName":"mv-job-identity"}}]
+    }}
+  }
+}

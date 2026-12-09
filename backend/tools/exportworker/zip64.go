@@ -178,6 +178,9 @@ type preparedEntry struct {
 }
 
 func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir string, memory *semaphore.Weighted, budget *downloadBudget) (entry preparedEntry) {
+	if s.jobs != nil {
+		return s.prepareJobEntry(ctx, item, limit, dir, budget)
+	}
 	var response *http.Response
 	var err error
 	if s.pool != nil {
@@ -319,8 +322,8 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	}()
 	groupSize := sourcesPerGroup
 	var memoryLimit int64 = entryMemoryLimit
-	if s.pool != nil {
-		groupSize = len(s.pool.endpoints)
+	if slots := poolCapacity(s); slots > 0 {
+		groupSize = slots
 		memoryLimit = 64 << 20
 	}
 	memory := semaphore.NewWeighted(memoryLimit)

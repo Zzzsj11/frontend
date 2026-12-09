@@ -23,6 +23,11 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "job" {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		defer cancel()
+		return runJobPod(ctx)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "node" {
 		return runNode()
 	}
@@ -61,13 +66,21 @@ func run() error {
 	if err != nil {
 		return errors.New("unable to initialize OSS")
 	}
-	store.pool, err = loadNodePool()
+	store.jobs, err = loadJobRunner(jobDir(), env("DEPLOYMENT_TIER", "test"))
 	if err != nil {
 		return err
 	}
-	if store.pool != nil {
-		c.slots = len(store.pool.endpoints)
-		c.workers = c.slots
+	if store.jobs != nil {
+		defer store.jobs.close()
+	} else {
+		store.pool, err = loadNodePool()
+		if err != nil {
+			return err
+		}
+	}
+	if slots := poolCapacity(store); slots > 0 {
+		c.slots = slots
+		c.workers = slots
 	}
 	var suffix [8]byte
 	if _, err = rand.Read(suffix[:]); err != nil {
@@ -256,7 +269,7 @@ func process(ctx context.Context, r repository, store storage, c config, j job) 
    AND scope='private' AND deleted_at IS NULL AND avatar_file_size IS NULL`, item.ID, j.User, item.URL, size)
 		return err
 	}
-	if store.pool != nil && !m.bundle {
+	if poolCapacity(store) > 0 && !m.bundle {
 		return store.pooledArchive(ctx, key, m, c.limit, report, saveSize)
 	}
 	return store.buildArchive(ctx, key, m, c.limit, report, saveSize, func(stage string) {

@@ -130,6 +130,26 @@ func (s storage) poolSource(item source) (source, error) {
 }
 
 func (s storage) pooledArchive(ctx context.Context, key string, m manifest, limit int64, progress archiveProgress, saveSize sourceSize) (string, int64, error) {
+	if s.jobs == nil {
+		return s.packageAttempt(ctx, key, m, limit, progress, saveSize, nil)
+	}
+	var address string
+	var size int64
+	err := s.jobs.execute(ctx, "package", func(ctx context.Context, c *jobConn) error {
+		var err error
+		address, size, err = s.packageAttempt(ctx, key, m, limit, progress, saveSize, c)
+		var stream *jobStreamError
+		if errors.As(err, &stream) {
+			return err
+		}
+		return localJobError(err)
+	})
+	return address, size, err
+}
+
+type jobStreamError struct{ error }
+
+func (s storage) packageAttempt(ctx context.Context, key string, m manifest, limit int64, progress archiveProgress, saveSize sourceSize, c *jobConn) (string, int64, error) {
 	request := packageRequest{Limit: limit, Markdown: m.markdown}
 	var expected int64
 	unknown := false
@@ -163,16 +183,25 @@ func (s storage) pooledArchive(ctx context.Context, key string, m manifest, limi
 		}
 		request.Parts = append(request.Parts, address)
 	}
-	res, err := s.pool.request(ctx, "/package", request)
-	if err != nil {
-		return "", 0, err
+	var next func(*nodeEvent) error
+	if c != nil {
+		if err = writeJobRequest(c, "package", request); err != nil {
+			return "", 0, &jobStreamError{err}
+		}
+		next = func(e *nodeEvent) error { return c.receive(e, 4<<20) }
+	} else {
+		res, err := s.pool.request(ctx, "/package", request)
+		if err != nil {
+			return "", 0, err
+		}
+		defer res.Body.Close()
+		decoder := json.NewDecoder(res.Body)
+		next = func(e *nodeEvent) error { return decoder.Decode(e) }
 	}
-	defer res.Body.Close()
-	decoder := json.NewDecoder(res.Body)
 	for {
 		var e nodeEvent
-		if err := decoder.Decode(&e); err != nil {
-			return "", 0, fmt.Errorf("export node stream: %w", err)
+		if err := next(&e); err != nil {
+			return "", 0, &jobStreamError{err}
 		}
 		if e.Error != "" {
 			return "", 0, errors.New("node failed to transfer package")

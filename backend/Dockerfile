@@ -7,7 +7,7 @@ ENV GOPROXY=https://goproxy.cn \
     GOSUMDB="sum.golang.org https://goproxy.cn/sumdb/sum.golang.org"
 COPY tools/exportworker/go.mod tools/exportworker/go.sum ./
 RUN go mod download
-COPY tools/exportworker/*.go ./
+COPY tools/exportworker/*.go tools/exportworker/job.json ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /mv-export-worker .
 
 FROM ${BACKEND_BASE_IMAGE}
