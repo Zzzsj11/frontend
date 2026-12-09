@@ -95,6 +95,7 @@ export async function generateShotVideo(
   onSubmitted?: (submittedAt: string) => void,
   onUpdate?: (snapshot: GenerationJobSnapshot) => void,
   retryJobId?: string,
+  mockVideo = false,
 ): Promise<{
   assetId?: string
   coverUrl: string
@@ -139,6 +140,7 @@ export async function generateShotVideo(
       ? undefined
       : JSON.stringify({
           request_id: requestId,
+          ...(mockVideo ? { mock: true } : {}),
           prompt,
           duration: options.duration,
           ratio: options.ratio,

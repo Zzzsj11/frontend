@@ -24,11 +24,12 @@ def test_catalog_is_complete_and_presentation_is_provider_free():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("row", video_rows(), ids=lambda row: row["code"])
-async def test_every_video_model_maps_to_canonical_platform_request(monkeypatch, row):
+@pytest.mark.parametrize("mock", (False, True))
+async def test_every_video_model_maps_to_canonical_platform_request(monkeypatch, row, mock):
     caps = row["capabilities"]
     duration = caps["durations"]["min"]
     resolution = "720p" if "720p" in caps["resolutions"] else caps["resolutions"][0]
-    request = VideoGenerationCreate(model=row["code"], prompt="Synthetic contract test", duration=duration, resolution=resolution, h3_mode="text")
+    request = VideoGenerationCreate(model=row["code"], mock=mock, prompt="Synthetic contract test", duration=duration, resolution=resolution, h3_mode="text")
     validate_video_references(request, caps)
     captured = []
 
@@ -51,6 +52,7 @@ async def test_every_video_model_maps_to_canonical_platform_request(monkeypatch,
         request={"model": row["code"], "_provider": "all-in-one", "_providerModelId": row["provider_model_id"], "_capabilities": caps},
     )
     assert await all_in_one.generate(request, job) == {"synthetic": True}
+    assert (captured[0].get("mock") is True) if mock else "mock" not in captured[0]
     assert len(captured) == 1
     assert captured[0]["model"] == row["provider_model_id"]
     assert captured[0]["duration"] == duration

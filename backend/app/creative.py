@@ -69,6 +69,7 @@ def task_json(item: PromptOptimizationTaskModel) -> dict[str, Any]:
 async def creative_status(user: CurrentUser):
     return {
         "providers": provider_status(),
+        "mockVideoEnabled": settings.mock_video_enabled,
         "limits": {"images": 9, "videos": 3, "audios": 3, "videoSeconds": 15, "audioSeconds": 15},
         "ratios": list(RATIOS),
         "durationRange": [4, 15],

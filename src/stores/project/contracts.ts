@@ -347,7 +347,12 @@ export type ProjectActions = {
     selectedOptions?: ShotGenOptions,
   ): Promise<void>
   /** 生成/重新生成分镜视频片段（场景 × 分镜提示词 × 出演角色 × 生成参数）；新片段作为资产追加并选中 */
-  generateShotFor(lineId: string, shotPrompt?: string, options?: ShotGenOptions): Promise<void>
+  generateShotFor(
+    lineId: string,
+    shotPrompt?: string,
+    options?: ShotGenOptions,
+    mockVideo?: boolean,
+  ): Promise<void>
   /** 从资产历史中选用某个视频片段 */
   selectShotAsset(lineId: string, assetId: string): Promise<boolean>
   generateAllVoices(): Promise<void>

@@ -4,6 +4,7 @@ import type { CreativeReferenceMedia } from '../types'
 export type CreativeProvider = 'gemini' | 'minimax'
 
 export interface CreativeStatus {
+  mockVideoEnabled?: boolean
   providers: Record<CreativeProvider, { configured: boolean; model: string }>
   limits: {
     images: number

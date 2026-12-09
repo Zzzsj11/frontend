@@ -77,7 +77,12 @@ export const mediaActions = {
   },
 
   /** 生成/重新生成分镜视频片段（场景 × 分镜提示词 × 出演角色 × 生成参数）；新片段作为资产追加并选中 */
-  async generateShotFor(lineId: string, shotPrompt?: string, options?: ShotGenOptions) {
+  async generateShotFor(
+    lineId: string,
+    shotPrompt?: string,
+    options?: ShotGenOptions,
+    mockVideo = false,
+  ) {
     if (this.taskVideoModelEditing) return
     const idx = this.lines.findIndex((l) => l.id === lineId)
     if (idx < 0 || this.lines[idx].shot.status === 'generating') return
@@ -130,6 +135,7 @@ export const mediaActions = {
             }
           },
           retryJobId,
+          mockVideo,
         )
       const still = this.lines.find((l) => l.id === lineId)
       if (still) {

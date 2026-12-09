@@ -100,6 +100,10 @@ if LLM_CHANNEL in {"yseeai", "toapis", "all-in-one"} and not LLM_API_KEY:
 
 @dataclass(frozen=True)
 class Settings:
+    @property
+    def mock_video_enabled(self) -> bool:
+        return os.environ.get("DEPLOYMENT_TIER") == "test"
+
     app_env: str = os.getenv("APP_ENV", "development").lower()
     host: str = os.getenv("APP_HOST", "127.0.0.1")
     port: int = int(os.getenv("APP_PORT", "8000"))

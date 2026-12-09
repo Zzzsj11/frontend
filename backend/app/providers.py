@@ -1182,6 +1182,8 @@ async def _archive_h3_video_to_tos(source_url: str, owner_prefix: str, filename:
 
 async def generate_video(request: VideoGenerationCreate, job: Job) -> dict[str, Any]:
     validate_media_job_source(job)
+    if request.mock and (not settings.mock_video_enabled or (job.request or {}).get("_provider") != "all-in-one"):
+        raise ProviderError("模拟视频仅支持测试环境的 All-in-One 模型")
     if (job.request or {}).get("_provider") == "all-in-one":
         from .all_in_one import generate
 

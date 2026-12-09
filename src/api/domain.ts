@@ -685,6 +685,7 @@ export async function generateShotVideo(
   onSubmitted?: (submittedAt: string) => void,
   onUpdate?: (snapshot: import('../utils/generationPoller').GenerationJobSnapshot) => void,
   retryJobId?: string,
+  mockVideo = false,
 ): Promise<{
   assetId?: string
   coverUrl: string
@@ -711,6 +712,7 @@ export async function generateShotVideo(
     onSubmitted,
     onUpdate,
     retryJobId,
+    mockVideo,
   )
 }
 

@@ -216,7 +216,11 @@ async def store_result(job: Any, body: dict[str, Any]) -> dict[str, Any]:
     if copied:
         archived_result = {**common, **copied, "archiveMethod": "oss_copy", "archiveMs": round((time.monotonic() - started) * 1000)}
         if job.kind == "video":
-            archived_result.update(duration=(job.request or {}).get("duration"), ratio=(job.request or {}).get("ratio"))
+            requested = job.request or {}
+            duration = copied.get("actualDuration") if requested.get("mock") else requested.get("duration")
+            archived_result.update(duration=duration, ratio=requested.get("ratio"))
+            if requested.get("mock"):
+                archived_result["mock"] = True
         return archived_result
     if job.kind == "image":
         stored = [await import_remote_image(url, owner + "/images") for url in urls]
@@ -268,6 +272,8 @@ async def generate(request: Any, job: Any) -> dict[str, Any]:
             generate_audio=request.generate_audio,
             watermark=request.watermark,
         )
+    if job.kind == "video" and request.mock:
+        payload["mock"] = True
     if job.kind == "video" and request.person_asset_mode:
         if model != "seedance-2.0":
             raise ProviderError("人物资产模式仅支持 SD2.0")

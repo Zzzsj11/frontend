@@ -247,6 +247,8 @@ class ImageGenerationCreate(BaseModel):
 
 
 class VideoGenerationCreate(BaseModel):
+    # Omit the default from persisted request fingerprints, including bulk storyboard submissions.
+    mock: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     # Keep pre-existing request fingerprints unchanged for callers using account preferences.
     use_saved_shot_model: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     require_requested_route: bool = False

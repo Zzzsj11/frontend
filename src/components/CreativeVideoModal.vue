@@ -39,6 +39,7 @@ const provider = ref<CreativeProvider>('gemini')
 const mode = ref<GenerationMode>('reference')
 const originalPrompt = ref('')
 const optimizedPrompt = ref('')
+const mockVideo = ref(false)
 const media = ref<CreativeReferenceMedia[]>([])
 const duration = ref(15)
 const ratio = ref<ShotGenOptions['ratio']>('16:9')
@@ -206,7 +207,7 @@ const create = async () => {
       optimizationTaskId: task.value?.id,
       options,
     })
-    void store.generateShotFor(line.id, line.optimizedPrompt, options)
+    void store.generateShotFor(line.id, line.optimizedPrompt, options, mockVideo.value)
   } catch (reason) {
     error.value = reason instanceof Error ? reason.message : '创建创意分镜失败'
   } finally {
@@ -349,6 +350,9 @@ onBeforeUnmount(() => {
           placeholder="优化结果会显示在这里，也可以继续修改…"
         />
       </label>
+      <label v-if="status?.mockVideoEnabled"
+        ><input v-model="mockVideo" type="checkbox" />使用固定测试视频（不扣费）</label
+      >
       <p v-if="error" class="error">{{ error }}</p>
     </div>
     <template #footer

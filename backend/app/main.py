@@ -965,6 +965,8 @@ async def _enqueue_video_generation(payload: VideoGenerationCreate, user: UserMo
     else:
         await apply_media_preference(db, user.id, "video", payload, catalogs=catalogs)
     model, provider = await require_active_model(db, payload.model or settings.video_model, "video")
+    if payload.mock and (not settings.mock_video_enabled or provider.code != "all-in-one"):
+        raise HTTPException(422, "模拟视频仅支持测试环境的 All-in-One 模型")
     preferred_video = (user.generation_preferences or {}).get("video") or {}
     line_model = (line.shot_options or {}).get("videoModel") if line else None
     if (
