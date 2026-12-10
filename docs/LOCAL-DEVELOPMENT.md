@@ -1,6 +1,6 @@
 # 本地开发
 
-优先使用本机 Node.js 22、Python 3.12（与生产镜像一致）和浏览器。轻量和完整预检使用 Go 1.24 或以上运行素材导出 Worker 测试。静态检查、单测、前端构建及 mock 浏览器验收不需要 Docker；真实 PostgreSQL/Redis 集成验收及完整本地应用才按需使用 Docker Desktop。
+优先使用本机 Node.js 22、Python 3.12（与生产镜像一致）和浏览器。轻量和完整预检使用 Go 1.25 或以上运行素材导出 Worker 测试。静态检查、单测、前端构建及 mock 浏览器验收不需要 Docker；真实 PostgreSQL/Redis 集成验收及完整本地应用才按需使用 Docker Desktop。
 
 ```bash
 npm ci

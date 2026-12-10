@@ -55,7 +55,7 @@ PLAYWRIGHT_BASE_URL=http://127.0.0.1:5173 make smoke-real
 
 `make preflight` 在上述结果之外运行 `make test-middleware`：创建本次独有的临时 PostgreSQL/Redis，执行从空库到 head 的全部迁移，再验证真实数据库的并发领取、失租恢复、软删除排除，以及 Redis 原子执行名额。供应商请求被网络限制阻止，模型调用为零。结束、失败或中断都删除本次容器、网络和测试数据；不接入本地已有业务库。
 
-Go 素材导出 Worker 的无数据库单测使用 Go 1.24+ 执行 `make test-export-worker`，本机轻量预检和 CI 的完整预检都会运行。完整预检使用相同 Go 工具链；`make test-middleware` 在刚迁移的独占数据库内建立合成工单，以同一项目核对 Python 与 Go 的选中视频、镜序、ZIP 成员名、提示词 Markdown 及取消/完成终态，再验证 Go 领取、续租、失租接管与跨项目调度。供应商与 OSS 传输均使用测试替身。
+Go 素材导出 Worker 的无数据库单测使用 Go 1.25+ 执行 `make test-export-worker`，本机轻量预检和 CI 的完整预检都会运行。完整预检使用相同 Go 工具链；`make test-middleware` 在刚迁移的独占数据库内建立合成工单，以同一项目核对 Python 与 Go 的选中视频、镜序、ZIP 成员名、提示词 Markdown 及取消/完成终态，再验证 Go 领取、续租、失租接管与跨项目调度。供应商与 OSS 传输均使用测试替身。
 
 `make migration-check` 单独验证临时 PostgreSQL 的完整迁移。Dockerfile、系统依赖或容器行为变化时追加 `make docker-build`，使用唯一临时镜像标签并在结束后删除；日常全量检查不再重复构建应用镜像。实际服务器发布仍需构建和验证不可变版本镜像。
 
