@@ -3508,7 +3508,11 @@ async def create_project_material_bundle(project_id: str, user: CurrentUser, db:
     await check_material_export_queue(db, user.id)
     members = project_zip_members(inputs)
     for member, task in zip(members, tasks, strict=True):
-        size = latest[task.id].archive_size
+        child = latest[task.id]
+        identity = (child.result_metadata or {}).get("archiveIdentity")
+        if identity:
+            member["archiveIdentity"] = identity
+        size = child.archive_size
         if size and size > 0:
             member["bytes"] = size
     entry = exports(

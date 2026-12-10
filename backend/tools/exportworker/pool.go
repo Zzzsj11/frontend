@@ -233,10 +233,14 @@ func (s storage) packageAttempt(ctx context.Context, key string, m manifest, lim
 		for i, tag := range e.ETags {
 			parts[i] = oss.UploadPart{PartNumber: i + 1, ETag: tag}
 		}
-		if _, err = s.bucket.CompleteMultipartUpload(upload, parts, oss.WithContext(ctx)); err != nil {
+		completed, err := s.bucket.CompleteMultipartUpload(upload, parts, oss.WithContext(ctx))
+		if err != nil {
 			return "", 0, err
 		}
 		done = true
+		if m.receipt != nil && e.CRC32 != nil {
+			*m.receipt = archiveIdentity{CRC32: *e.CRC32, ETag: completed.ETag}
+		}
 		address := url.URL{Scheme: "https", Host: s.host, Path: "/" + key}
 		return address.String(), e.Uploaded, nil
 	}

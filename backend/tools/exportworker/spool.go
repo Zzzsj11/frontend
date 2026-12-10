@@ -19,6 +19,7 @@ import (
 )
 
 type bundleIO struct {
+	copies          chan struct{}
 	receive, upload *rate.Limiter
 	floor           int64
 	// Serialize the free-space check and physical allocation for all bundles.
@@ -45,7 +46,7 @@ func newBundleIO() (*bundleIO, error) {
 		return rate.NewLimiter(rate.Limit(int64(speed)<<20), 256<<10)
 	}
 	log.Printf("bundle transfer settings: receive=%d MiB/s upload=%d MiB/s minimum free=%d MiB", receive, upload, floor)
-	return &bundleIO{receive: limiter(receive), upload: limiter(upload), floor: int64(floor) << 20}, nil
+	return &bundleIO{copies: make(chan struct{}, 4), receive: limiter(receive), upload: limiter(upload), floor: int64(floor) << 20}, nil
 }
 
 func limitedReader(ctx context.Context, r io.Reader, limiter *rate.Limiter) io.Reader {

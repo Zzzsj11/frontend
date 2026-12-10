@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -53,6 +54,9 @@ func TestNodeManifestProgressAndArchive(t *testing.T) {
 		if err := dec.Decode(&event); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if event.CRC32 == nil || *event.CRC32 != crc32.ChecksumIEEE(uploaded.Bytes()) {
+		t.Fatal("node receipt checksum mismatch")
 	}
 	if event.Count != 1 || event.Read != 5 || event.Uploaded != int64(uploaded.Len()) || len(event.ETags) != 1 {
 		t.Fatalf("bad completion: %+v", event)

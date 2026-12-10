@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/time/rate"
+	"hash/crc32"
 	"io"
 	"net"
 	"net/http"
@@ -28,6 +29,7 @@ type packageRequest struct {
 type nodeEvent struct {
 	Count          int
 	Read, Uploaded int64
+	CRC32          *uint32 `json:",omitempty"`
 	Sizes          []int64
 	ETags          []string
 	Error          string
@@ -192,29 +194,69 @@ type partWriter struct {
 	ctx         context.Context
 	client      *http.Client
 	urls, tags  []string
-	buf         bytes.Buffer
+	pending     chan partResult
+	buf, spare  bytes.Buffer
 	size, limit int64
 }
 
+type partResult struct {
+	tag    string
+	buffer bytes.Buffer
+	err    error
+}
+
+// Only the pack goroutine mutates the receipt and owns the next writable buffer.
+func (w *partWriter) wait() error {
+	if w.pending == nil {
+		return nil
+	}
+	result := <-w.pending
+	w.pending = nil
+	w.spare = result.buffer
+	w.spare.Reset()
+	if result.err == nil {
+		w.tags = append(w.tags, result.tag)
+	}
+	return result.err
+}
+
 func (w *partWriter) flush() error {
+	if err := w.wait(); err != nil {
+		return err
+	}
 	if w.buf.Len() == 0 {
 		return nil
 	}
-	req, err := http.NewRequestWithContext(w.ctx, "PUT", w.urls[len(w.tags)], bytes.NewReader(w.buf.Bytes()))
+	if len(w.tags) >= len(w.urls) {
+		return errors.New("missing upload part")
+	}
+	target := w.urls[len(w.tags)]
+	block := w.buf
+	w.buf, w.spare = w.spare, bytes.Buffer{}
+	done := make(chan partResult, 1)
+	w.pending = done
+	go func() {
+		tag, err := w.upload(target, block.Bytes())
+		done <- partResult{tag, block, err}
+	}()
+	return nil
+}
+
+func (w *partWriter) upload(target string, data []byte) (string, error) {
+	req, err := http.NewRequestWithContext(w.ctx, "PUT", target, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return "", err
 	}
 	res, err := w.client.Do(req)
 	if err != nil {
-		return errors.New("part upload failed")
+		return "", errors.New("part upload failed")
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 || res.Header.Get("ETag") == "" {
-		return fmt.Errorf("part rejected: %d", res.StatusCode)
+	tag := res.Header.Get("ETag")
+	if res.StatusCode != 200 || tag == "" {
+		return "", fmt.Errorf("part rejected: %d", res.StatusCode)
 	}
-	w.tags = append(w.tags, res.Header.Get("ETag"))
-	w.buf.Reset()
-	return nil
+	return tag, nil
 }
 func (w *partWriter) Write(data []byte) (int, error) {
 	if int64(len(data)) > w.limit-w.size {
@@ -237,8 +279,11 @@ func (w *partWriter) Write(data []byte) (int, error) {
 }
 
 func (n *nodeService) pack(ctx context.Context, a nodeAccess, p packageRequest, emit func(nodeEvent) error) error {
+	ctx, cancel := context.WithCancel(ctx)
 	sink := &partWriter{ctx: ctx, client: n.client, urls: p.Parts, limit: p.Limit}
-	archive := zip.NewWriter(sink)
+	defer func() { cancel(); _ = sink.wait() }()
+	checksum := crc32.NewIEEE()
+	archive := zip.NewWriter(io.MultiWriter(sink, checksum))
 	sizes := make([]int64, 0, len(p.Assets))
 	var event nodeEvent
 	var last time.Time
@@ -304,6 +349,11 @@ func (n *nodeService) pack(ctx context.Context, a nodeAccess, p packageRequest, 
 	if err = sink.flush(); err != nil {
 		return err
 	}
+	if err = sink.wait(); err != nil {
+		return err
+	}
+	sum := checksum.Sum32()
+	event.CRC32 = &sum
 	event.Uploaded = sink.size
 	event.Sizes = sizes
 	event.ETags = sink.tags

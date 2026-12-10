@@ -212,6 +212,7 @@ func execute(r repository, store storage, c config, j job) {
 			}
 		}
 	}()
+	j.receipt = &archiveIdentity{}
 	archive, size, err := process(ctx, r, store, c, j)
 	failure := ""
 	if err != nil && !errors.Is(context.Cause(ctx), errCancelRequested) && !errors.Is(err, errCancelRequested) {
@@ -272,6 +273,16 @@ func process(ctx context.Context, r repository, store storage, c config, j job) 
 		_, err := r.db.Exec(ctx, `UPDATE digital_humans SET avatar_file_size=$4,updated_at=now() WHERE id=$1 AND user_id=$2 AND avatar_url=$3
    AND scope='private' AND deleted_at IS NULL AND avatar_file_size IS NULL`, item.ID, j.User, item.URL, size)
 		return err
+	}
+	m.receipt = j.receipt
+	if m.bundle && store.jobs != nil {
+		plan, err := store.planBundle(j.User, m.sources, c.limit)
+		if err != nil {
+			return "", 0, err
+		}
+		if plan != nil {
+			return store.copyBundle(ctx, r, j, key, m, plan, report)
+		}
 	}
 	if poolCapacity(store) > 0 && !m.bundle {
 		return store.pooledArchive(ctx, key, m, c.limit, report, saveSize)
