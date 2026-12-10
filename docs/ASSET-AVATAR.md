@@ -114,7 +114,7 @@ SD2.0 人物参考的新流程由 all in one 按需承担：MV 传 OSS 或历史
 | `backend/migrations/versions/d4f2b8e6a1c0_*.py` | 英合资产字段的历史加列迁移（非当前 head；保留迁移链）                                                    |
 | 已删除：`backend/scripts/ensure_asset_avatars.py`       | cron 补扫脚本                                                                                           |
 | 已删除：`scripts/sync-digital-human-assets.sh`          | 宿主机 Compose 包装入口，读取当前部署版本后在 backend 容器执行补扫                                      |
-| `backend/tests/test_generation_jobs.py`         | 全部相关自动化测试                                                                                      |
+| `backend/tests/test_jobs_legacy_portraits.py`         | 全部相关自动化测试                                                                                      |
 
 ## 8. 自动化测试覆盖
 
@@ -123,7 +123,7 @@ SD2.0 人物参考的新流程由 all in one 按需承担：MV 传 OSS 或历史
 - 端到端：POST /api/generations/videos 时 payload 中角色 URL 被替换为 asset://
 - 用户数字人：创建时同步注册、换图重注册、注册失败降级不阻断
 
-> 相关测试包括 `test_generation_jobs.py`、`test_prompts.py`、`test_headshot_prompt_migration.py`、`test_identity_headshot_scripts.py`，浏览器回归见 `e2e/user/digital-human-headshot.spec.ts`。它们验证请求与状态流转，不代替真实出图质量审核。
+> 相关测试包括 `test_jobs_legacy_portraits.py`、`test_prompts.py`、`test_headshot_prompt_migration.py`、`test_identity_headshot_scripts.py`，浏览器回归见 `e2e/user/digital-human-headshot.spec.ts`。它们验证请求与状态流转，不代替真实出图质量审核。
 
 ## 9. 注意事项 / 坑
 

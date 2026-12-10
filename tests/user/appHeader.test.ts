@@ -9,13 +9,25 @@ describe('AppHeader provider balances', () => {
   beforeEach(() => setActivePinia(createPinia()))
   afterEach(() => vi.useRealTimers())
 
-  it('只展示 All in one Key 剩余积分', () => {
+  it.each([
+    {
+      role: 'user' as const,
+      isSuperAdmin: false,
+      title: '更新于 2026/09/16 20:00:00 · 点击刷新平台积分',
+    },
+    {
+      role: 'admin' as const,
+      isSuperAdmin: true,
+      title: '当前 Key ms_test*** · 月额度 200 积分 · 已用 76.5 · 预占 0 · 点击刷新',
+    },
+  ])('$role 顶栏展示余额及该角色可见的积分信息', ({ role, isSuperAdmin, title }) => {
     const auth = useAuthStore()
     auth.user = {
       id: 'u1',
       username: 'dev01',
       displayName: 'Dev 01',
-      role: 'user',
+      role,
+      isSuperAdmin,
       mustChangePassword: false,
     }
     auth.allInOneCredits = {
@@ -26,6 +38,7 @@ describe('AppHeader provider balances', () => {
       spentPoints: '76.5',
       reservedPoints: '0',
       keyMasked: 'ms_test***',
+      updatedAt: '2026-09-16T12:00:00Z',
     }
     const wrapper = mount(AppHeader, {
       global: {
@@ -37,7 +50,7 @@ describe('AppHeader provider balances', () => {
     const allInOne = wrapper.get('.balance-pill.all-in-one')
     expect(allInOne.text()).toContain('All in one')
     expect(allInOne.text()).toContain('123.50')
-    expect(allInOne.attributes('title')).toContain('当前 Key ms_test***')
+    expect(allInOne.attributes('title')).toBe(title)
     wrapper.unmount()
   })
 
@@ -72,6 +85,7 @@ describe('AppHeader provider balances', () => {
     expect(wrapper.get('.balance-pill.all-in-one .balance-value').text()).toBe('100.00')
     await wrapper.get('.balance-pill.all-in-one').trigger('click')
     expect(loadCredits).toHaveBeenCalledTimes(2)
+    expect(loadCredits).toHaveBeenLastCalledWith(true)
     wrapper.unmount()
   })
 

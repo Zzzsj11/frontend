@@ -1,0 +1,53 @@
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.operational-grid article {
+  min-height: 106px;
+}
+.metric-grid article {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+  border-top: 3px solid var(--palette-12b76a);
+}
+.metric-grid article.warning {
+  border-top-color: var(--palette-f79009);
+}
+.metric-grid article.critical {
+  border-top-color: var(--palette-f04438);
+}
+.metric-grid b {
+  font-size: 25px;
+  color: var(--palette-1d2939);
+}
+.metric-grid small {
+  overflow: hidden;
+  color: var(--palette-667085);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.metric-grid svg {
+  width: 100%;
+  height: 40px;
+  margin-top: 7px;
+}
+.metric-grid polyline {
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 1.6;
+  vector-effect: non-scaling-stroke;
+}
+@media (max-width: 1100px) {
+  .metric-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+@media (max-width: 720px) {
+  .metric-grid {
+    grid-template-columns: 1fr;
+  }
+}

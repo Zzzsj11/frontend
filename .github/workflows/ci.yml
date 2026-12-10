@@ -20,7 +20,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: npm ci
       - run: python -m venv backend/.venv && backend/.venv/bin/pip install -r backend/requirements-dev.txt
-      - run: make preflight
+      - name: Native checks, Go export worker and disposable middleware
+        run: make preflight
         env:
           LOCAL_POSTGRES_IMAGE: docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
           LOCAL_REDIS_IMAGE: docker.io/library/redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499

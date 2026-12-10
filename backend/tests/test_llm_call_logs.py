@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import storyboard_prompt
 from app.database import session_factory
+from app.storyboard_prompts import model_call as outline_model_call
 from app.token_usage import add_llm_call_log
 
 
@@ -25,7 +25,7 @@ def _fake_client(*, text: str = '{"ok": true}', error: Exception | None = None):
 def test_call_records_request_snapshot_response_and_duration() -> None:
     records: list[dict] = []
     messages = [{"role": "user", "content": "原始提示词"}]
-    text = asyncio.run(storyboard_prompt._call(_fake_client(), messages, 100, usage_records=records, operation="storyboard_line"))
+    text = asyncio.run(outline_model_call._call(_fake_client(), messages, 100, usage_records=records, operation="storyboard_line"))
     assert text == '{"ok": true}'
     assert len(records) == 1
     record = records[0]
@@ -45,7 +45,7 @@ def test_call_records_api_error_with_snapshot() -> None:
     records: list[dict] = []
     with pytest.raises(RuntimeError):
         asyncio.run(
-            storyboard_prompt._call(
+            outline_model_call._call(
                 _fake_client(error=RuntimeError("upstream 404")),
                 [{"role": "user", "content": "失败前的提示词"}],
                 100,

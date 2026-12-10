@@ -130,7 +130,7 @@ async def test_oss_material_archive_streams_ordered_parts_or_aborts(monkeypatch,
 
 @pytest.mark.asyncio
 async def test_project_zip_preserves_nested_archives_and_deduplicates_names(monkeypatch):
-    from app.domain import project_zip_members
+    from app.material_exports.bundle import project_zip_members
 
     bucket = Bucket()
     monkeypatch.setattr(material_zip, "OssStorage", lambda: SimpleNamespace(bucket=bucket))

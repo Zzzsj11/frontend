@@ -79,10 +79,10 @@ def test_system_human_runtime_identity_is_headshot_only() -> None:
 
 
 def test_uploaded_character_keeps_its_category_and_is_visible_immediately(client, monkeypatch) -> None:
-    from app import domain
+    from app.workspace import characters as workspace_characters
 
     user_id, headers = create_and_login_user(client, "uploaded-role-viewer")
-    monkeypatch.setattr(domain, "is_user_owned_tos_url", lambda url, owner: owner == user_id and url.startswith(f"https://tos.test/users/{user_id}/"))
+    monkeypatch.setattr(workspace_characters, "is_user_owned_tos_url", lambda url, owner: owner == user_id and url.startswith(f"https://tos.test/users/{user_id}/"))
     style = client.post("/api/digital-human-styles", headers=headers, json={"name": "用户上传"})
     assert style.status_code == 201
     created = client.post(
@@ -100,7 +100,21 @@ def test_uploaded_character_keeps_its_category_and_is_visible_immediately(client
     assert created.status_code == 201, created.text
     assert created.json()["style"] == "用户上传"
     listed = client.get("/api/digital-humans", headers=headers).json()
-    assert any(item["id"] == created.json()["id"] and item["style"] == "用户上传" for item in listed)
+    character_id = created.json()["id"]
+    full = next(item for item in listed if item["id"] == character_id)
+    assert full["style"] == "用户上传"
+    summaries = client.get("/api/digital-humans?summary=true", headers=headers).json()
+    assert [item["id"] for item in summaries] == [item["id"] for item in listed]
+    summary = next(item for item in summaries if item["id"] == character_id)
+    assert summary == {key: full[key] for key in ("id", "name", "styleId", "style", "avatar", "originalAvatar", "description", "assetCode", "gender", "scope", "readOnly")}
+    assert "systemPrompt" in full
+    other = client.post("/api/digital-human-styles", headers=headers, json={"name": "新分类"}).json()
+    for patch, expected in (({"name": "已改名"}, "用户上传"), ({"style_id": other["id"]}, "新分类"), ({"style_id": None}, "未分类")):
+        updated = client.patch(f"/api/digital-humans/{character_id}", headers=headers, json=patch)
+        assert updated.status_code == 200
+        latest = client.get("/api/digital-humans", headers=headers).json()
+        assert updated.json() == next(item for item in latest if item["id"] == character_id)
+        assert updated.json()["style"] == expected
 
 
 def test_all_deletes_are_soft_deletes(client) -> None:
@@ -186,7 +200,7 @@ def test_general_storyboard_allows_genre_without_secondary_category(client) -> N
 def test_general_storyboard_outline_generation_is_async(client, monkeypatch) -> None:
     import time
 
-    from app import domain
+    from app.storyboards import general_execution
 
     async def fake_general_outline(*, config, selected_humans, on_progress=None):
         if on_progress:
@@ -221,7 +235,7 @@ def test_general_storyboard_outline_generation_is_async(client, monkeypatch) -> 
             "requestId": "gen-outline-test",
         }
 
-    monkeypatch.setattr(domain, "generate_general_story_outline", fake_general_outline)
+    monkeypatch.setattr(general_execution, "generate_general_story_outline", fake_general_outline)
     _, headers = create_and_login_user(client, "general-async-user")
     project = client.post("/api/projects", headers=headers, json={"name": "General Async"}).json()
     created = client.post(
@@ -270,7 +284,7 @@ def test_general_storyboard_outline_generation_is_async(client, monkeypatch) -> 
 def test_general_storyboard_all_empty_outline_needs_no_cast(client, monkeypatch) -> None:
     import time
 
-    from app import domain
+    from app.storyboards import general_execution
 
     async def fake_general_outline(*, config, selected_humans, on_progress=None):
         assert selected_humans == []
@@ -293,7 +307,7 @@ def test_general_storyboard_all_empty_outline_needs_no_cast(client, monkeypatch)
             "requestId": "empty-outline",
         }
 
-    monkeypatch.setattr(domain, "generate_general_story_outline", fake_general_outline)
+    monkeypatch.setattr(general_execution, "generate_general_story_outline", fake_general_outline)
     _, headers = create_and_login_user(client, "empty-outline-user")
     project = client.post("/api/projects", headers=headers, json={"name": "Empty MV"}).json()
     created = client.post(
@@ -327,13 +341,13 @@ def test_general_storyboard_all_empty_outline_needs_no_cast(client, monkeypatch)
 
 
 def test_material_exports_are_isolated_between_users(client, monkeypatch) -> None:
-    from app import domain
+    from app.material_exports import legacy_archive
 
     class Storage:
         async def put_file(self, key, path, content_type=None, progress_callback=None):
             return f"https://tos.test/{key}"
 
-    monkeypatch.setattr(domain, "get_storage", lambda: Storage())
+    monkeypatch.setattr(legacy_archive, "get_storage", lambda: Storage())
     _, user_a = create_and_login_user(client, "export-user-a")
     _, user_b = create_and_login_user(client, "export-user-b")
     project = client.post("/api/projects", headers=user_a, json={"name": "Export project"}).json()
@@ -432,7 +446,11 @@ def test_project_reorder_applies_only_to_own_projects(client) -> None:
     listed = client.get("/api/projects", headers=headers).json()
     assert [item["id"] for item in listed] == reordered
 
-    # 其它用户的项目 id 混入：被静默忽略（不占排序位，也不改写他人数据）
+    # Repeated IDs keep their last input position. Restore the initial order before testing partial updates.
+    assert client.patch("/api/projects/reorder", headers=headers, json={"order": [ids[0], ids[2], ids[1], ids[0]]}).status_code == 200
+    assert [item["id"] for item in client.get("/api/projects", headers=headers).json()] == [ids[2], ids[1], ids[0]]
+    client.patch("/api/projects/reorder", headers=headers, json={"order": reordered})
+    # Other accounts' IDs occupy their submitted positions but never change their owners' data.
     _, outsider = create_and_login_user(client, "reorder-outsider")
     foreign = client.post("/api/projects", headers=outsider, json={"name": "foreign"}).json()
     client.patch("/api/projects/reorder", headers=headers, json={"order": [ids[1], foreign["id"], ids[2]]})
@@ -492,13 +510,13 @@ def test_material_export_keeps_previous_ready_until_replaced(client, monkeypatch
 
     from conftest import TEST_DB
 
-    from app import domain
+    from app.material_exports import admission as export_admission
 
     async def fake_export(export_id: str, job) -> dict:
         # 不推进导出状态：导出记录保持 queued，便于测试幂等与清理分支
         return {}
 
-    monkeypatch.setattr(domain, "_run_material_export", fake_export)
+    monkeypatch.setattr(export_admission, "_run_material_export", fake_export)
 
     _, headers = create_and_login_user(client, "export-clean-owner")
     project = client.post("/api/projects", headers=headers, json={"name": "E"}).json()
@@ -533,7 +551,7 @@ def test_material_export_keeps_previous_ready_until_replaced(client, monkeypatch
         assert client.get(f"/api/material-exports/{foreign.json()['id']}", headers=headers).status_code == 200
 
         # 用户级并发上限：存在进行中导出时，对另一个任务发起导出返回 429
-        monkeypatch.setattr(domain, "settings", replace(domain.settings, export_per_user_queue_limit=1))
+        monkeypatch.setattr(export_admission, "settings", replace(export_admission.settings, export_per_user_queue_limit=1))
         blocked = client.post(f"/api/tasks/{other_task['id']}/material-exports", headers=headers)
         assert blocked.status_code == 429
         assert "导出" in blocked.json()["detail"]
@@ -553,13 +571,14 @@ def test_worker_export_queue_releases_capacity_on_claim(client, monkeypatch) -> 
 
     from conftest import TEST_DB
 
-    from app import domain
+    from app import jobs as jobs_module
+    from app.material_exports import admission as export_admission
 
     async def keep_queued(*args):
         pass
 
-    monkeypatch.setattr(domain.jobs, "dispatch", keep_queued)
-    monkeypatch.setattr(domain, "settings", replace(domain.settings, job_execution_mode="worker", export_per_user_queue_limit=1))
+    monkeypatch.setattr(jobs_module.jobs, "dispatch", keep_queued)
+    monkeypatch.setattr(export_admission, "settings", replace(export_admission.settings, job_execution_mode="worker", export_per_user_queue_limit=1))
     _, headers = create_and_login_user(client, "export-wait-owner")
     project = client.post("/api/projects", headers=headers, json={"name": "queue"}).json()
     tasks = [client.post(f"/api/projects/{project['id']}/tasks", headers=headers, json={"title": str(i)}).json() for i in range(2)]
@@ -580,9 +599,10 @@ def test_worker_export_queue_releases_capacity_on_claim(client, monkeypatch) -> 
 def test_material_export_progress_counters_never_regress(client, monkeypatch) -> None:
     import asyncio
 
-    from app import domain
+    from app import jobs as jobs_module
     from app.database import session_factory
     from app.jobs import Job
+    from app.material_exports import progress as export_progress
     from app.models import MaterialExportModel
 
     user_id, headers = create_and_login_user(client, "export-progress-owner")
@@ -598,10 +618,10 @@ def test_material_export_progress_counters_never_regress(client, monkeypatch) ->
         async def no_job_progress(_job, _progress):
             return None
 
-        monkeypatch.setattr(domain.jobs, "update_progress", no_job_progress)
+        monkeypatch.setattr(jobs_module.jobs, "update_progress", no_job_progress)
         job = Job(id="job-export-progress", kind="export")
-        await domain._set_export_progress(export_id, job, 20, "下载中", processed_assets=5, processed_bytes=12_000, total_bytes=20_000)
-        await domain._set_export_progress(export_id, job, 21, "下载中", processed_assets=3, processed_bytes=9_000, total_bytes=18_000)
+        await export_progress._set_export_progress(export_id, job, 20, "下载中", processed_assets=5, processed_bytes=12_000, total_bytes=20_000)
+        await export_progress._set_export_progress(export_id, job, 21, "下载中", processed_assets=3, processed_bytes=9_000, total_bytes=18_000)
         async with session_factory() as session:
             item = await session.get(MaterialExportModel, export_id)
             assert item.processed_assets == 5
@@ -616,8 +636,8 @@ def test_private_humans_sort_before_system(client) -> None:
     from datetime import datetime, timedelta, timezone
 
     from app.database import session_factory
-    from app.domain import uid
     from app.models import DigitalHumanModel
+    from app.project_access import uid
 
     user_id, headers = create_and_login_user(client, "dh-sort-owner")
 
@@ -655,10 +675,10 @@ def test_storyboard_line_generation_per_user_concurrency_limit(client, monkeypat
     import asyncio
     from datetime import datetime, timezone
 
-    from app import domain
     from app.database import session_factory
-    from app.domain import uid
     from app.models import StoryboardLineModel
+    from app.project_access import uid
+    from app.storyboards import line_execution
 
     async def fake_storyboard_line(**kwargs):
         return {
@@ -669,7 +689,7 @@ def test_storyboard_line_generation_per_user_concurrency_limit(client, monkeypat
             "requestId": "req-limit",
         }
 
-    monkeypatch.setattr(domain, "generate_storyboard_line", fake_storyboard_line)
+    monkeypatch.setattr(line_execution, "generate_storyboard_line", fake_storyboard_line)
 
     _, headers = create_and_login_user(client, "limit-owner")
     _, other = create_and_login_user(client, "limit-other")
@@ -731,8 +751,8 @@ def test_only_owner_can_check_original_image_and_lookup_never_creates_a_job(clie
     from app import all_in_one
     from app.database import session_factory
     from app.jobs import jobs
+    from app.media_providers.recovery import check_existing_image
     from app.models import GenerationJobModel
-    from app.providers import check_existing_image
 
     owner, headers = create_and_login_user(client, "image-check-owner")
     _, outsider = create_and_login_user(client, "image-check-outsider")
@@ -769,10 +789,11 @@ def test_only_owner_can_check_original_image_and_lookup_never_creates_a_job(clie
     found = client.post(endpoint, headers=headers)
     assert found.status_code == 200
     assert found.json()["id"] == job_id
-    assert found.json()["provider_task_id"] == "original-platform-image"
+    assert "provider_task_id" not in found.json()
     assert lookup.await_args.args[1]["Idempotency-Key"] == key
     dispatched, runner = dispatch.await_args.args
     assert dispatched.id == job_id
+    assert dispatched.provider_task_id == "original-platform-image"
     assert runner is check_existing_image
     assert client.post(endpoint, headers=headers).json()["status"] == "queued"
     dispatch.assert_awaited_once()

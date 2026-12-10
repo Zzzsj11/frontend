@@ -13,9 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .all_in_one_catalog import VIDEO_MODEL_CODES
 from .auth import CurrentUser
 from .database import database_session
-from .domain import owned_task, task_json
 from .generation_preferences import fetch_channels
 from .models import AiModelModel, AiProviderModel, GenerationJobModel, ProjectTaskModel, StoryboardLineModel, UserModel
+from .project_access import owned_task
+from .workspace.project_records import task_json
 
 router = APIRouter(prefix="/api")
 

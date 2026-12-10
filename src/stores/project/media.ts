@@ -1,3 +1,4 @@
+import { needsBatchVideo } from '../../utils/videoProgress'
 import { useAuthStore } from '../auth'
 import type { ScriptLine, ShotAsset, ShotGenOptions } from '../../types'
 import * as api from '../../api/domain'
@@ -148,6 +149,9 @@ export const mediaActions = {
           model: genOptions.videoModel,
           digitalHumanIds: [...line.digitalHumanIds],
         }
+        const previousVideos =
+          still.shot.availableVideoCount ?? still.shot.assets.filter((item) => item.videoUrl).length
+        still.shot.availableVideoCount = previousVideos + Number(Boolean(videoUrl))
         still.shot.assets.push(asset)
         still.shot.currentAssetId = asset.id
         asset.coverUrl = coverThumbnailUrl || coverUrl
@@ -246,11 +250,7 @@ export const mediaActions = {
     if (flagKey) localStorage.setItem(flagKey, '1')
     const watcher = taskId ? registerTaskWatcher(taskId) : null
     const interrupted = () => this.activeTaskId !== taskId || Boolean(watcher?.signal.aborted)
-    const needsShot = (line: ScriptLine) =>
-      line.generationStatus === 'succeeded' &&
-      line.shot.status !== 'done' &&
-      !['manual_review', 'auto_reconciling'].includes(line.shot.generationPhase || '')
-    const pending = [...this.lines].filter(needsShot)
+    const pending = this.lines.filter(needsBatchVideo)
     let cursor = 0
     const worker = async () => {
       while (!interrupted()) {
@@ -260,7 +260,7 @@ export const mediaActions = {
         // 刷新恢复时，已在后端生成的行等待落定；其他 worker 继续使用剩余并发槽位。
         await this._awaitShotSettled(line, watcher?.signal)
         if (interrupted()) return
-        if (needsShot(line)) await this.generateShotFor(line.id)
+        if (needsBatchVideo(line)) await this.generateShotFor(line.id)
       }
     }
     const dispatchConcurrency = pending.length

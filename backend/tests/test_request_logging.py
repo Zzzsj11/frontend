@@ -132,3 +132,72 @@ def test_request_logs_require_admin(client):
         assert client.get("/api/admin/request-logs/runs").status_code == 401
     finally:
         client.headers["Authorization"] = saved_auth
+
+
+def test_http_logs_omit_creative_inputs_and_response_records(client):
+    sentinel = "a private lyric that belongs only in the project"
+    run_id = _run_id("content")
+    headers = {"X-Test-Run-Id": run_id}
+    response = client.post("/api/projects", json={"name": sentinel}, headers=headers)
+    assert response.status_code == 201
+    invalid = client.post("/api/projects", json={"name": {"lyrics": sentinel}}, headers=headers)
+    assert invalid.status_code == 422
+    items = client.get("/api/admin/request-logs", params={"runId": run_id}).json()["items"]
+    assert len(items) == 2
+    for row in items:
+        detail = client.get(f"/api/admin/request-logs/{row['id']}").json()
+        assert sentinel not in str(detail)
+    errors = client.get("/api/admin/api-errors").json()["items"]
+    item = next(row for row in errors if row["errorCode"] == invalid.json()["errorCode"])
+    assert "requestPayload" not in item
+    assert sentinel not in client.get(f"/api/admin/api-errors/{item['id']}").text
+
+
+def test_summary_groups_matched_routes_and_reports_coverage(client, monkeypatch):
+    import asyncio
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from app.admin_routes import logs
+    from app.database import session_factory
+    from app.models import ApiRequestLogModel, utcnow
+
+    path = "/api/tasks/{task_id}"
+    run_id = _run_id("route-template")
+    client.get("/api/tasks/missing-route-sample", headers={"X-Test-Run-Id": run_id})
+
+    async def seed():
+        async with session_factory.begin() as db:
+            assert await db.scalar(select(ApiRequestLogModel.route_template).where(ApiRequestLogModel.run_id == run_id)) == path
+            for n in range(4):
+                db.add(
+                    ApiRequestLogModel(
+                        id=f"{run_id}-{n}",
+                        run_id="",
+                        path=f"/api/tasks/fixture-{n}",
+                        route_template=path if n == 2 else None,
+                        method="GET",
+                        status_code=404,
+                        duration_ms=10 + n,
+                        created_at=utcnow() + timedelta(seconds=n),
+                    )
+                )
+
+    asyncio.run(seed())
+    monkeypatch.setattr(logs, "SUMMARY_SAMPLE_LIMIT", 3)
+    result = client.get("/api/admin/request-logs/summary?includeCoverage=true&minCount=3").json()
+    assert result["sampleCount"] == 3 and result["truncated"] and result["oldestAt"] <= result["newestAt"]
+    assert result["items"] == [{"path": path, "method": "GET", "count": 3, "avgMs": 12, "p95Ms": 13, "maxMs": 13}]
+
+
+def test_export_conflict_shows_owner_title_without_copying_it_into_diagnostics(client):
+    project = client.post("/api/projects", json={"name": "export"}).json()["id"]
+    title = "private task title for the owner"
+    task = client.post(f"/api/projects/{project}/tasks", json={"title": title})
+    assert task.status_code == 201
+    conflict = client.get(f"/api/projects/{project}/material-exports/plan")
+    assert conflict.status_code == 409 and title in conflict.json()["detail"]
+    summary = client.get("/api/admin/api-errors").json()
+    row = next(item for item in summary["items"] if item["errorCode"] == conflict.json()["errorCode"])
+    assert title not in str(row) and title not in client.get(f"/api/admin/api-errors/{row['id']}").text

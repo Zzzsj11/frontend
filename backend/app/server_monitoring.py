@@ -9,6 +9,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
+from .latency import p95_of_sorted
 from .models import (
     GenerationJobModel,
     LlmCallLogModel,
@@ -17,13 +18,10 @@ from .models import (
     ServerTrafficMonthModel,
     utcnow,
 )
+from .monitoring_history import metric_json, read_metric_history, used_percent
 
 GIB = 1024**3
 WORKER_LIMITS = {"image/video": 4, "export": 1, "chat": 2, "ass/general outline": 2, "storyboard line (API)": 4}
-
-
-def _percent(used: int | float, total: int | float) -> float:
-    return round(float(used) / float(total) * 100, 2) if total else 0.0
 
 
 def _month_start(value: datetime) -> date:
@@ -33,13 +31,6 @@ def _month_start(value: datetime) -> date:
 
 def _aware(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-
-
-def _percentile(values: list[float], percentile: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    return round(ordered[min(len(ordered) - 1, int((len(ordered) - 1) * percentile))], 2)
 
 
 async def _workload_snapshot(db: AsyncSession, captured_at: datetime) -> dict[str, Any]:
@@ -61,13 +52,20 @@ async def _workload_snapshot(db: AsyncSession, captured_at: datetime) -> dict[st
     completed = list(
         (
             await db.execute(
-                select(GenerationJobModel).where(
+                select(
+                    GenerationJobModel.kind,
+                    GenerationJobModel.status,
+                    GenerationJobModel.created_at,
+                    GenerationJobModel.started_at,
+                    GenerationJobModel.finished_at,
+                    GenerationJobModel.first_result_observed_at,
+                ).where(
                     GenerationJobModel.deleted_at.is_(None),
                     GenerationJobModel.finished_at >= since,
                     GenerationJobModel.status.in_(("succeeded", "failed")),
                 )
             )
-        ).scalars()
+        ).all()
     )
     by_kind: dict[str, dict[str, Any]] = {}
     for job in completed:
@@ -87,13 +85,19 @@ async def _workload_snapshot(db: AsyncSession, captured_at: datetime) -> dict[st
         stats.update(
             {
                 "kind": kind,
-                "queue_wait_seconds": {"avg": round(sum(queue) / len(queue), 2) if queue else 0, "p95": _percentile(queue, 0.95)},
-                "execution_seconds": {"avg": round(sum(execution) / len(execution), 2) if execution else 0, "p95": _percentile(execution, 0.95)},
-                "end_to_end_seconds": {"avg": round(sum(end_to_end) / len(end_to_end), 2) if end_to_end else 0, "p95": _percentile(end_to_end, 0.95)},
+                "queue_wait_seconds": {"avg": round(sum(queue) / len(queue), 2) if queue else 0, "p95": round(p95_of_sorted(sorted(queue)), 2)},
+                "execution_seconds": {"avg": round(sum(execution) / len(execution), 2) if execution else 0, "p95": round(p95_of_sorted(sorted(execution)), 2)},
+                "end_to_end_seconds": {"avg": round(sum(end_to_end) / len(end_to_end), 2) if end_to_end else 0, "p95": round(p95_of_sorted(sorted(end_to_end)), 2)},
                 "observationCoveragePercent": round(stats.pop("observed") / max(1, stats["success"] + stats["failed"]) * 100, 2),
             }
         )
-    llm_rows = list((await db.execute(select(LlmCallLogModel).where(LlmCallLogModel.deleted_at.is_(None), LlmCallLogModel.created_at >= since))).scalars())
+    llm_rows = (
+        await db.execute(
+            select(LlmCallLogModel.duration_ms, LlmCallLogModel.status, LlmCallLogModel.total_tokens).where(
+                LlmCallLogModel.deleted_at.is_(None), LlmCallLogModel.created_at >= since
+            )
+        )
+    ).all()
     durations = [float(row.duration_ms) for row in llm_rows]
     return {
         "queues": sorted(queues.values(), key=lambda x: x["kind"]),
@@ -103,7 +107,7 @@ async def _workload_snapshot(db: AsyncSession, captured_at: datetime) -> dict[st
             "failed": sum(row.status != "ok" for row in llm_rows),
             "tokens": sum(row.total_tokens for row in llm_rows),
             "avgMs": round(sum(durations) / len(durations), 2) if durations else 0,
-            "p95Ms": _percentile(durations, 0.95),
+            "p95Ms": round(p95_of_sorted(sorted(durations)), 2),
         },
         "configuredExecutionLimits": WORKER_LIMITS,
     }
@@ -196,10 +200,10 @@ async def ingest_server_metric(db: AsyncSession, payload: dict[str, Any]) -> Ser
 
 
 async def _evaluate_alerts(db: AsyncSession, sample: ServerMetricSampleModel, traffic: ServerTrafficMonthModel) -> None:
-    memory_used = _percent(sample.memory_total_bytes - sample.memory_available_bytes, sample.memory_total_bytes)
-    disk_used = _percent(sample.disk_total_bytes - sample.disk_available_bytes, sample.disk_total_bytes)
-    traffic_used = _percent(traffic.egress_bytes, traffic.quota_bytes)
-    swap_used = _percent(sample.swap_total_bytes - sample.swap_free_bytes, sample.swap_total_bytes)
+    memory_used = used_percent(sample.memory_total_bytes - sample.memory_available_bytes, sample.memory_total_bytes)
+    disk_used = used_percent(sample.disk_total_bytes - sample.disk_available_bytes, sample.disk_total_bytes)
+    traffic_used = used_percent(traffic.egress_bytes, traffic.quota_bytes)
+    swap_used = used_percent(sample.swap_total_bytes - sample.swap_free_bytes, sample.swap_total_bytes)
     checks = (
         ("cpu", "CPU 使用率过高", sample.cpu_percent, 80.0, 95.0, "%"),
         ("memory", "可用内存不足", memory_used, 80.0, 90.0, "% 已使用"),
@@ -253,55 +257,9 @@ async def _evaluate_alerts(db: AsyncSession, sample: ServerMetricSampleModel, tr
             active.current_value = value
 
 
-def metric_json(item: ServerMetricSampleModel) -> dict[str, Any]:
-    memory_used = _percent(item.memory_total_bytes - item.memory_available_bytes, item.memory_total_bytes)
-    disk_used = _percent(item.disk_total_bytes - item.disk_available_bytes, item.disk_total_bytes)
-    return {
-        "capturedAt": item.captured_at.isoformat(),
-        "cpuPercent": item.cpu_percent,
-        "cpuIowaitPercent": item.cpu_iowait_percent,
-        "load": [item.load_1, item.load_5, item.load_15],
-        "memoryUsedPercent": memory_used,
-        "memoryTotalBytes": item.memory_total_bytes,
-        "memoryAvailableBytes": item.memory_available_bytes,
-        "swapTotalBytes": item.swap_total_bytes,
-        "swapFreeBytes": item.swap_free_bytes,
-        "diskUsedPercent": disk_used,
-        "diskTotalBytes": item.disk_total_bytes,
-        "diskAvailableBytes": item.disk_available_bytes,
-        "networkTxBps": item.network_tx_bps,
-        "networkRxBps": item.network_rx_bps,
-        "diskReadBps": item.disk_read_bps,
-        "diskWriteBps": item.disk_write_bps,
-        "diskReadIops": item.disk_read_iops,
-        "diskWriteIops": item.disk_write_iops,
-        "filesystems": item.filesystems,
-        "interface": item.interface,
-        "containers": item.containers,
-        "workloads": item.workloads,
-    }
-
-
-async def monitoring_summary(db: AsyncSession, hours: int = 24, source: str = "primary") -> dict[str, Any]:
+async def monitoring_summary(db: AsyncSession, hours: int = 24, source: str = "primary", *, compact: bool = False) -> dict[str, Any]:
     since = utcnow() - timedelta(hours=max(1, min(hours, 24 * 35)))
-    samples = list(
-        (
-            await db.execute(
-                select(ServerMetricSampleModel)
-                .where(
-                    ServerMetricSampleModel.source == source,
-                    ServerMetricSampleModel.captured_at >= since,
-                    ServerMetricSampleModel.deleted_at.is_(None),
-                )
-                .order_by(ServerMetricSampleModel.captured_at)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    step = max(1, len(samples) // 300)
-    points = [metric_json(item) for item in samples[::step]]
-    latest = samples[-1] if samples else None
+    latest, points = await read_metric_history(db, source, since, compact=compact)
     month = _month_start(utcnow())
     traffic = (
         await db.execute(
@@ -337,7 +295,7 @@ async def monitoring_summary(db: AsyncSession, hours: int = 24, source: str = "p
             "quotaBytes": quota,
             "egressBytes": used,
             "remainingBytes": max(0, quota - used),
-            "usedPercent": _percent(used, quota),
+            "usedPercent": used_percent(used, quota),
             "accounting": "public-egress",
             "unit": "GiB",
             "reset": "calendar-month",

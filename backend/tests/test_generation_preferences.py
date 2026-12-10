@@ -112,14 +112,15 @@ def test_channel_limits_reject_unsupported_media_without_switching_model():
 def test_admin_comparison_validates_channels_before_calling_models(client, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from app import admin, generation_preferences
+    from app import generation_preferences
+    from app.admin_routes import comparisons
 
     async def catalog(*args):
         return {"selection_parameter": "channel", "channels": [{"channel": "toapis", "available": True}]}
 
     monkeypatch.setattr(generation_preferences, "fetch_channels", catalog)
     compare = AsyncMock(return_value=[])
-    monkeypatch.setattr(admin, "compare_chat_models", compare)
+    monkeypatch.setattr(comparisons, "compare_chat_models", compare)
     model = "gemini-3.8-flash-all-in-one"
     payload = {"models": [model], "prompt": "synthetic", "channels": {model: "missing"}}
     assert client.post("/api/admin/chat-comparison/run", json=payload).status_code == 422

@@ -61,7 +61,7 @@ async def test_reverse_image_completion_and_deleted_job_costs(client):
 async def test_chat_failure_sets_job_terminal_and_records_one_usage(client, monkeypatch):
     from dataclasses import replace
 
-    from app import chat, worker
+    from app import chat, worker_runners
     from app.models import ChatSessionModel, UserModel
 
     monkeypatch.setattr(chat, "settings", replace(chat.settings, llm_api_key=""))
@@ -70,7 +70,7 @@ async def test_chat_failure_sets_job_terminal_and_records_one_usage(client, monk
         session = ChatSessionModel(id="terminal-chat", user_id=owner, system_prompt="test", status="running")
         db.add(session)
         job = await jobs.enqueue(db, "chat", {"session_id": session.id}, user_id=owner)
-    await jobs.run_claimed(job, worker._runner(job))
+    await jobs.run_claimed(job, worker_runners._runner(job))
     async with session_factory() as db:
         row = await db.get(GenerationJobModel, job.id)
         assert row.status == "failed" and "LLM_API_KEY" in row.error
@@ -102,8 +102,8 @@ async def test_deleted_media_never_dispatches_unsubmitted_provider(client):
 
 @pytest.mark.asyncio
 async def test_outline_model_wait_has_no_transaction_and_preserves_parallel_changes(client, monkeypatch):
-    from app import domain
     from app.models import ProjectTaskModel
+    from app.storyboards import general_execution
 
     user_id = client.get("/api/auth/me").json()["id"]
     project = client.post("/api/projects", json={"name": "outline progress test"}).json()
@@ -134,10 +134,10 @@ async def test_outline_model_wait_has_no_transaction_and_preserves_parallel_chan
         error.usage_records = [{"operation": "general_story_outline", "usage": {"total_tokens": 3}}]
         raise error
 
-    monkeypatch.setattr(domain, "session_factory", tracked_session)
-    monkeypatch.setattr(domain, "generate_general_story_outline", generate)
+    monkeypatch.setattr(general_execution, "session_factory", tracked_session)
+    monkeypatch.setattr(general_execution, "generate_general_story_outline", generate)
     await jobs.run_claimed(
-        job, lambda owned: domain._run_general_outline_generation(task_id=task["taskId"], user_id=user_id, project_id=project["id"], selected_humans=[], job=owned)
+        job, lambda owned: general_execution._run_general_outline_generation(task_id=task["taskId"], user_id=user_id, project_id=project["id"], selected_humans=[], job=owned)
     )
     async with session_factory() as db:
         stored = await db.get(ProjectTaskModel, task["taskId"])
@@ -152,7 +152,8 @@ async def test_outline_model_wait_has_no_transaction_and_preserves_parallel_chan
 async def test_admin_sync_never_reuses_another_workers_id(client, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from app import admin, redis_store
+    from app import redis_store
+    from app.admin_routes import job_management
 
     row = GenerationJobModel(
         id="owned-worker-sync",
@@ -166,7 +167,7 @@ async def test_admin_sync_never_reuses_another_workers_id(client, monkeypatch):
     async with session_factory.begin() as db:
         db.add(row)
     query = AsyncMock()
-    monkeypatch.setattr(admin, "query_provider_task", query)
+    monkeypatch.setattr(job_management, "query_provider_task", query)
     monkeypatch.setattr(redis_store, "notify_worker", AsyncMock())
     response = client.post(f"/api/admin/jobs/{row.id}/sync")
     assert response.status_code == 200 and response.json()["action"] == "skipped"
@@ -178,7 +179,7 @@ async def test_admin_sync_never_reuses_another_workers_id(client, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_known_image_archive_failure_keeps_bill_visible_and_recovers_once(client):
-    from app.providers import ProviderSubmissionUncertainError
+    from app.media_providers.errors import ProviderSubmissionUncertainError
 
     user = client.get("/api/auth/me").json()
     async with session_factory.begin() as db:

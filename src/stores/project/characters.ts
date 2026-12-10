@@ -16,6 +16,17 @@ import type { ProjectContext } from './contracts'
 const terminalPortraitError = (error: unknown) =>
   error instanceof GenerationJobFailed || (error instanceof ApiError && error.status === 410)
 
+async function resolveStyleId(store: ProjectContext, name: string): Promise<string> {
+  const current = store.dhStyleIds[name]
+  if (current) return current
+  const session = currentSession()
+  const style = await api.createDigitalHumanStyle(name)
+  session.throwIfAborted()
+  store.dhStyleIds[name] = style.id
+  if (!store.dhStyles.includes(name)) store.dhStyles.push(name)
+  return style.id
+}
+
 export const charactersActions = {
   /** 加入/移出全局角色阵容；移出时同步从所有分镜的出演角色中移除，保证全局统一 */
   async toggleCast(digitalHumanId: string) {
@@ -54,14 +65,8 @@ export const charactersActions = {
     styleId?: string
   }): Promise<DigitalHuman> {
     const session = currentSession()
-    let styleId = input.styleId ?? this.dhStyleIds[input.style]
-    if (!styleId) {
-      const style = await api.createDigitalHumanStyle(input.style)
-      session.throwIfAborted()
-      styleId = style.id
-      this.dhStyleIds[input.style] = style.id
-      if (!this.dhStyles.includes(input.style)) this.dhStyles.push(input.style)
-    }
+    const styleId = input.styleId ?? (await resolveStyleId(this, input.style))
+    session.throwIfAborted()
     const dh = await api.createDigitalHuman({
       name: input.name,
       sourceJobId: input.sourceJobId,
@@ -179,14 +184,8 @@ export const charactersActions = {
     this.dhGenerating = true
     this.dhGeneratingPhase = input.avatar ? 'uploading' : 'generating'
     try {
-      let styleId = this.dhStyleIds[input.style]
-      if (!styleId) {
-        const style = await api.createDigitalHumanStyle(input.style)
-        session.throwIfAborted()
-        styleId = style.id
-        this.dhStyleIds[input.style] = style.id
-        if (!this.dhStyles.includes(input.style)) this.dhStyles.push(input.style)
-      }
+      const styleId = await resolveStyleId(this, input.style)
+      session.throwIfAborted()
       const reference = input.avatar
         ? await api.uploadDataUrl(input.avatar, `${nextId('reference')}.jpg`)
         : undefined
@@ -308,22 +307,27 @@ export const charactersActions = {
   ) {
     const dh = this.digitalHumans.find((d) => d.id === id)
     if (!dh || dh.readOnly) return
+    const session = currentSession()
+    const styleId = patch.style ? await resolveStyleId(this, patch.style) : undefined
+    session.throwIfAborted()
     await api.updateDigitalHuman(id, {
       name: patch.name,
-      style_id: patch.style ? this.dhStyleIds[patch.style] : undefined,
+      style_id: styleId,
       description: patch.description,
       avatar_prompt: patch.avatarPrompt,
     })
+    session.throwIfAborted()
     Object.assign(dh, patch)
-    if (patch.style) this.ensureDhStyle(patch.style)
   },
 
   /** 删除数字人：同步从全局阵容与所有分镜出演角色中移除 */
-  deleteDigitalHuman(id: string) {
+  async deleteDigitalHuman(id: string) {
     const idx = this.digitalHumans.findIndex((d) => d.id === id)
     if (idx < 0 || this.digitalHumans[idx].readOnly) return
-    void api.deleteDigitalHuman(id)
-    this.digitalHumans.splice(idx, 1)
+    const session = currentSession()
+    await api.deleteDigitalHuman(id)
+    session.throwIfAborted()
+    this.digitalHumans = this.digitalHumans.filter((human) => human.id !== id)
     const c = this.castIds.indexOf(id)
     if (c >= 0) this.castIds.splice(c, 1)
     this.lines.forEach((l) => {

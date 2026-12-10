@@ -1,8 +1,5 @@
 """Retirement regression tests use isolated SQLite schemas, not a full PostgreSQL upgrade."""
 
-import os
-import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -196,31 +193,3 @@ def test_single_head_and_unbroken_history():
     assert directory.get_revision(REVISION).down_revision == PREVIOUS
     revisions = {revision.revision for revision in directory.walk_revisions()}
     assert {"0001_initial", PREVIOUS, REVISION, "c8f2a6d1e409", "a9d4e7f2c601", "b4e8c2d7a913"} <= revisions
-
-
-def test_fresh_database_full_upgrade(tmp_path):
-    database = tmp_path / "full-chain.db"
-    assert not database.exists()
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", "-c", str(ROOT / "alembic.ini"), "upgrade", "head"],
-        cwd=ROOT,
-        env={**os.environ, "DATABASE_URL": f"sqlite+aiosqlite:///{database}"},
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    output = result.stdout + result.stderr
-    if result.returncode and (
-        "d668fb1d8c09_multi_user_persistence_and_soft_delete.py" in output
-        and 'op.drop_constraint(op.f("chat_messages_session_id_fkey")' in output
-        and "NotImplementedError: No support for ALTER of constraints in SQLite dialect" in output
-    ):
-        pytest.xfail("Full chain blocked at d668fb1d8c09: SQLite cannot ALTER/drop chat_messages FK; PostgreSQL still required")
-    assert result.returncode == 0, output
-    engine = sa.create_engine(sa.URL.create("sqlite", database=str(database)))
-    try:
-        with engine.connect() as connection:
-            assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == scripts().get_current_head()
-            assert "ppio_asset_avatar_url" not in {column["name"] for column in sa.inspect(connection).get_columns("digital_humans")}
-    finally:
-        engine.dispose()

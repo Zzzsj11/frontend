@@ -275,6 +275,25 @@ async def test_video_billing_reconciles_success_failed_and_excluded(client):
     assert client.get("/api/admin/video-billing", params={"q": "billing-"}).json()["total"] == 5
 
 
+async def test_reconcile_reuses_active_job_and_allows_a_new_run_after_completion(client, isolated_jobs_db, monkeypatch):
+    dispatch = AsyncMock()
+    monkeypatch.setattr("app.jobs.jobs.dispatch", dispatch)
+    path = "/api/admin/video-billing/reconcile"
+    responses = await asyncio.gather(*(asyncio.to_thread(client.post, path) for _ in range(2)))
+    assert [r.status_code for r in responses] == [200, 200]
+    first, second = (r.json() for r in responses)
+    assert first["jobId"] == second["jobId"]
+    assert {first["reused"], second["reused"]} == {True, False}
+    dispatch.assert_awaited_once()
+    async with session_factory.begin() as db:
+        job = await db.get(GenerationJobModel, first["jobId"])
+        job.status = "succeeded"
+    response = client.post(path)
+    assert response.status_code == 200
+    assert response.json()["jobId"] != first["jobId"] and response.json()["reused"] is False
+    assert dispatch.await_count == 2
+
+
 def test_video_billing_requires_admin(client):
     created = client.post("/api/admin/users", json={"username": "billing-normal-user", "password": "secure-pass-123"}).json()
     login = client.post("/api/auth/login", json={"username": "billing-normal-user", "password": "secure-pass-123"}).json()
@@ -288,7 +307,7 @@ def test_generation_job_persists_agent_request_attribution(client, monkeypatch):
     async def no_dispatch(*_args, **_kwargs):
         return None
 
-    monkeypatch.setattr("app.main.jobs.dispatch", no_dispatch)
+    monkeypatch.setattr("app.jobs.jobs.dispatch", no_dispatch)
     response = client.post(
         "/api/generations/videos",
         json={"prompt": "Agent 归因测试", "duration": 5, "model": "doubao-seedance-2.0-all-in-one"},
@@ -604,8 +623,8 @@ def test_admin_sync_refreshes_settlement_without_resubmitting_or_duplicating_usa
     provider = AsyncMock(
         return_value={"id": "synthetic-platform-bill", "status": "SUCCEEDED", "usage": {"platformBilling": {"status": "settled", "points": "150.125600", "cny": "1.501256"}}}
     )
-    monkeypatch.setattr("app.admin.query_provider_task", provider)
-    monkeypatch.setattr("app.admin.job_manager.is_active", lambda _: False)
+    monkeypatch.setattr("app.admin_routes.job_management.query_provider_task", provider)
+    monkeypatch.setattr("app.admin_routes.job_management.job_manager.is_active", lambda _: False)
     for _ in range(2):
         response = client.post(f"/api/admin/jobs/{job_id}/sync")
         assert response.status_code == 200, response.text

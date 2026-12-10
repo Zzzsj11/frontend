@@ -1,28 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useLogout } from '../composables/useLogout'
+import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { useAuthStore } from '../stores/auth'
+import { formatChinaDateTime } from '../utils/dateTime'
 import DeploymentBadge from './DeploymentBadge.vue'
-
+import AccountMenu from './AccountMenu.vue'
 const auth = useAuthStore()
-const { logout, loggingOut } = useLogout()
-const menuOpen = ref(false)
-const menu = ref<HTMLElement | null>(null)
-const userName = computed(() => auth.user?.displayName || auth.user?.username || '用户')
-const userInitial = computed(() => userName.value.trim().charAt(0).toUpperCase() || 'U')
 const allInOneTitle = computed(() => {
   const credits = auth.allInOneCredits
   if (!credits?.available)
     return credits?.message?.replace(/all in one/gi, '平台') || '点击刷新平台积分'
+  if (!auth.user?.isSuperAdmin)
+    return `更新于 ${formatChinaDateTime(credits.updatedAt ?? '')} · 点击刷新平台积分`
   return `当前 Key ${credits.keyMasked || '--'} · 月额度 ${credits.monthlyPoints || '--'} 积分 · 已用 ${credits.spentPoints || '--'} · 预占 ${credits.reservedPoints || '--'} · 点击刷新`
 })
-const hasAdminAccess = computed(() => auth.canAccessAdmin)
-const closeFromOutside = (event: MouseEvent) => {
-  if (menu.value && !menu.value.contains(event.target as Node)) menuOpen.value = false
-}
-const closeFromEscape = (event: KeyboardEvent) => {
-  if (event.key === 'Escape') menuOpen.value = false
-}
 const BALANCE_AUTO_REFRESH_MS = 5 * 60_000
 const refreshBalance = () => {
   if (!auth.user?.mustChangePassword && document.visibilityState === 'visible') {
@@ -43,16 +33,12 @@ const refreshBalanceWhenVisible = () => {
 }
 let refreshTimer = 0
 onMounted(() => {
-  document.addEventListener('click', closeFromOutside)
-  document.addEventListener('keydown', closeFromEscape)
   window.addEventListener('focus', refreshBalanceIfStale)
   document.addEventListener('visibilitychange', refreshBalanceWhenVisible)
   refreshTimer = window.setInterval(refreshBalanceIfStale, BALANCE_AUTO_REFRESH_MS)
   if (!auth.allInOneCredits) refreshBalance()
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('click', closeFromOutside)
-  document.removeEventListener('keydown', closeFromEscape)
   window.removeEventListener('focus', refreshBalanceIfStale)
   document.removeEventListener('visibilitychange', refreshBalanceWhenVisible)
   window.clearInterval(refreshTimer)
@@ -71,47 +57,14 @@ onBeforeUnmount(() => {
       <button
         class="balance-pill all-in-one"
         :title="allInOneTitle"
-        @click="void auth.loadAllInOneCredits()"
+        @click="void auth.loadAllInOneCredits(true)"
       >
         <span class="balance-icon" aria-hidden="true">◎</span>
         <span class="balance-provider">All in one</span>
         <span class="balance-value">{{ auth.allInOneCredits?.remainingDisplay || '--' }}</span>
         <span class="balance-key">积分</span>
       </button>
-      <div ref="menu" class="user-menu">
-        <button
-          class="user-trigger"
-          :aria-expanded="menuOpen"
-          aria-haspopup="menu"
-          @click.stop="menuOpen = !menuOpen"
-        >
-          <span class="user-name">{{ userName }}</span>
-          <span class="user-avatar">{{ userInitial }}</span>
-          <span class="chevron" :class="{ open: menuOpen }">⌄</span>
-        </button>
-        <div v-if="menuOpen" class="user-dropdown" role="menu">
-          <div class="user-summary">
-            <strong>{{ userName }}</strong
-            ><span>@{{ auth.user?.username }}</span>
-          </div>
-          <RouterLink
-            v-if="hasAdminAccess"
-            role="menuitem"
-            to="/admin"
-            target="_blank"
-            rel="noopener"
-            @click="menuOpen = false"
-            >管理后台</RouterLink
-          >
-          <RouterLink role="menuitem" to="/account/password" @click="menuOpen = false"
-            >修改密码</RouterLink
-          >
-          <p v-if="auth.user?.mustChangePassword" class="password-warning">请尽快修改初始密码</p>
-          <button class="logout" role="menuitem" :disabled="loggingOut" @click="logout">
-            {{ loggingOut ? '正在退出登录…' : '退出登录' }}
-          </button>
-        </div>
-      </div>
+      <AccountMenu />
     </div>
   </header>
 </template>
@@ -234,103 +187,6 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.user-menu {
-  position: relative;
-}
-.user-trigger {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 7px 0 12px;
-  font: inherit;
-}
-.user-name {
-  max-width: 100px;
-  overflow: hidden;
-  font-size: 13px;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.user-avatar {
-  display: grid;
-  width: 28px;
-  height: 28px;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--primary-gradient);
-  color: var(--palette-ffffff);
-  font-size: var(--font-sm);
-  font-weight: 700;
-  box-shadow: 0 3px 9px var(--palette-rgba-255-94-36-0-18);
-}
-.chevron {
-  margin-right: 2px;
-  color: var(--palette-a08775);
-  font-size: 13px;
-  transition: transform 0.15s;
-}
-.chevron.open {
-  transform: rotate(180deg);
-}
-.user-dropdown {
-  position: absolute;
-  top: 46px;
-  right: 0;
-  display: flex;
-  width: 190px;
-  flex-direction: column;
-  padding: 8px;
-  border: 1px solid var(--palette-eadfd6);
-  border-radius: var(--radius-lg);
-  background: var(--palette-ffffff);
-  box-shadow: var(--shadow-dropdown);
-}
-.user-summary {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 0 4px 6px;
-  padding: 7px 7px 10px;
-  border-bottom: 1px solid var(--palette-f1e9e3);
-}
-.user-summary strong {
-  font-size: 13px;
-}
-.user-summary span {
-  color: var(--palette-a09186);
-  font-size: 11px;
-}
-.user-dropdown a,
-.logout {
-  padding: 9px 11px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--palette-4a4038);
-  text-align: left;
-  text-decoration: none;
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-.user-dropdown a:hover,
-.logout:hover {
-  background: var(--primary-light);
-  color: var(--primary);
-}
-.logout {
-  color: var(--palette-d64b3f);
-}
-.password-warning {
-  margin: 4px;
-  padding: 7px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--warning-light);
-  color: var(--warning);
-  font-size: 11px;
-  line-height: 1.45;
-}
 @media (max-width: 640px) {
   .app-header {
     margin: 6px 8px 0;
@@ -338,8 +194,7 @@ onBeforeUnmount(() => {
   .brand-name {
     font-size: var(--font-md);
   }
-  .beta,
-  .user-name {
+  .beta {
     display: none;
   }
   .balance-pill {

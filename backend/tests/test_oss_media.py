@@ -126,3 +126,9 @@ def test_missing_stock_portrait_accepts_restored_oss_object(config, monkeypatch)
         with pytest.raises(httpx.HTTPStatusError):
             migration._copy(client, writer, source, key, versioned=True)
     writer.bucket.put_object.assert_not_called()
+
+
+def test_legacy_tos_configuration_cannot_write_new_media(config, monkeypatch):
+    monkeypatch.setattr(storage, "settings", replace(config, storage_backend="tos"))
+    with pytest.raises(RuntimeError, match="OSS"):
+        storage.get_storage()

@@ -12,6 +12,7 @@ from test_video_submission_recovery import video_submission  # noqa: F401
 
 from app import all_in_one, platform_archive, providers, storage, video_metadata, video_reconciliation
 from app.jobs import Job, jobs
+from app.media_providers import errors as media_errors
 
 HOST = "platform.oss-cn-shenzhen.aliyuncs.com"
 
@@ -108,7 +109,7 @@ async def test_partial_copy_retries_the_same_job_destinations(archive_storage):
         return successful_copy(source, key)
 
     copy.side_effect = fail_thumbnail
-    with pytest.raises(providers.ProviderError, match="OSS 复制失败"):
+    with pytest.raises(media_errors.ProviderError, match="OSS 复制失败"):
         await all_in_one.store_result(Job(**job_fields), response)
     first_calls = copy.await_args_list.copy()
     assert len(first_calls) == 3

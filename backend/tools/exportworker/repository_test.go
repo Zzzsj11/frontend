@@ -2,15 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
-	"strings"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// 用隔离 PostgreSQL 测试领单、续租与导出状态流转。
 func TestPostgresExportLifecycle(t *testing.T) {
 	if os.Getenv("GO_EXPORT_WORKER_DISPOSABLE_DB") != "1" {
 		t.Skip("requires disposable PostgreSQL fixture")
@@ -59,8 +61,19 @@ func TestPostgresExportLifecycle(t *testing.T) {
 		t.Fatalf("switched projects while first is active: %v %v", next, err)
 	}
 	j := jobs[0]
+	data, err := os.ReadFile(os.Getenv("GO_EXPORT_WORKER_MANIFEST"))
+	if err != nil {
+		t.Fatalf("read Python inline manifest from disposable proof: %v", err)
+	}
+	var expected struct {
+		Sources  []source
+		Markdown string
+	}
+	if err := json.Unmarshal(data, &expected); err != nil {
+		t.Fatal(err)
+	}
 	m, err := first.manifest(ctx, j)
-	if err != nil || len(m.sources) != 1 || m.sources[0].Name != "videos/01.mp4" || m.sources[0].Bytes != 1234 || !strings.Contains(m.markdown, "场景：") {
+	if err != nil || !reflect.DeepEqual(m.sources, expected.Sources) || m.markdown != expected.Markdown {
 		t.Fatalf("bad manifest: %+v %v", m, err)
 	}
 	bm, err := first.manifest(ctx, bundle)
@@ -136,6 +149,14 @@ func TestPostgresExportLifecycle(t *testing.T) {
 	next, err = first.claim(ctx, 5, 5)
 	if err != nil || len(next) != 1 || next[0].Project != "go-project-b" {
 		t.Fatalf("next project %v %v", next, err)
+	}
+	if err = first.finish(ctx, next[0], "https://some.example/next.zip", 1234, ""); err != nil {
+		t.Fatal(err)
+	}
+	var cancelled bool
+	if err = db.QueryRow(ctx, `SELECT j.status='cancelled' AND e.status='cancelled' AND e.archive_url IS NULL
+FROM generation_jobs j JOIN material_exports e ON e.generation_job_id=j.id WHERE j.id=$1`, replayed.ID).Scan(&cancelled); err != nil || !cancelled {
+		t.Fatalf("cancellation was not terminal on both records: %v", err)
 	}
 	var jobStatus, exportStatus string
 	if err = db.QueryRow(ctx, `SELECT j.status,e.status FROM generation_jobs j JOIN material_exports e ON e.generation_job_id=j.id WHERE j.id=$1`, j.ID).Scan(&jobStatus, &exportStatus); err != nil || jobStatus != "succeeded" || exportStatus != "ready" {

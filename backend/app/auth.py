@@ -14,6 +14,7 @@ from fastapi import Cookie, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from .config import settings
 from .database import database_session, session_factory
@@ -120,22 +121,26 @@ async def require_user(
         token_version = int(payload.get("ver", 0))
     except (jwt.PyJWTError, KeyError, ValueError) as exc:
         raise HTTPException(401, "登录已过期", headers={"WWW-Authenticate": "Bearer"}) from exc
-    user = await session.get(UserModel, user_id)
-    if not user or user.deleted_at is not None or user.status != "active":
-        raise HTTPException(401, "用户不可用")
-    if token_version != user.auth_version:
-        raise HTTPException(401, "登录凭证已失效", headers={"WWW-Authenticate": "Bearer"})
-    active_session = await session.scalar(
+    family_active = (
         select(RefreshTokenModel.id)
         .where(
-            RefreshTokenModel.user_id == user_id,
-            RefreshTokenModel.family_id == payload.get("sid"),
+            RefreshTokenModel.user_id == UserModel.id,
+            RefreshTokenModel.family_id == payload["sid"],
             RefreshTokenModel.revoked_at.is_(None),
             RefreshTokenModel.deleted_at.is_(None),
             RefreshTokenModel.expires_at > utcnow(),
         )
-        .limit(1)
+        .exists()
     )
+    columns = [UserModel.id, UserModel.username, UserModel.status, UserModel.deleted_at, UserModel.auth_version, UserModel.must_change_password, UserModel.role]
+    if request.url.path == "/api/auth/me":
+        columns.extend((UserModel.display_name, UserModel.daily_chat_limit, UserModel.daily_image_limit, UserModel.daily_video_limit))
+    row = (await session.execute(select(UserModel, family_active).where(UserModel.id == user_id).options(load_only(*columns, raiseload=True)))).one_or_none()
+    if not row or row[0].deleted_at is not None or row[0].status != "active":
+        raise HTTPException(401, "用户不可用")
+    user, active_session = row
+    if token_version != user.auth_version:
+        raise HTTPException(401, "登录凭证已失效", headers={"WWW-Authenticate": "Bearer"})
     if not active_session:
         raise HTTPException(401, "登录会话已失效", headers={"WWW-Authenticate": "Bearer"})
     if user.must_change_password and request.url.path not in {

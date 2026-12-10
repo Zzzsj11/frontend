@@ -16,12 +16,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// main Go 可执行程序的入口。启动失败会以非零状态退出，便于容器判断进程失败。
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
 }
 
+// run 装载配置并注册 worker。health 子命令只检查当前主机的数据库心跳。
 func run() error {
 	if err := loadSecrets(); err != nil {
 		return err
@@ -74,6 +76,7 @@ func run() error {
 	return serve(stop, r, store, c)
 }
 
+// workerStatus 更新实例心跳和运行状态。实例心跳与单个工单的续租相互独立。
 func workerStatus(r repository, status string, active int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -86,6 +89,7 @@ func workerStatus(r repository, status string, active int) error {
 	return err
 }
 
+// serve 集中处理轮询、实例心跳、租约巡检和工单完成通知。active 由这一条协程维护。
 func serve(stop context.Context, r repository, store storage, c config) error {
 	poll := time.NewTicker(750 * time.Millisecond)
 	defer poll.Stop()
@@ -124,6 +128,7 @@ func serve(stop context.Context, r repository, store storage, c config) error {
 	startJobs()
 	for {
 		select {
+		// 停止领单后继续更新 draining 心跳，直到所有在途任务退出。
 		case <-stop.Done():
 			workerStatus(r, "draining", active)
 			for active > 0 {
@@ -149,6 +154,7 @@ func serve(stop context.Context, r repository, store storage, c config) error {
 	}
 }
 
+// execute 用独立于停机信号的上下文执行工单，使正常停机可以等待在途任务。确认失租时取消处理。
 func execute(r repository, store storage, c config, j job) {
 	ctx, stop := context.WithCancelCause(context.Background())
 	watchDone := make(chan struct{})
@@ -211,6 +217,7 @@ func execute(r repository, store storage, c config, j job) {
 	}
 }
 
+// process 校验工单标识、组装素材清单并生成本次尝试独有的对象键。进度回调由 ZIP 写入器驱动。
 func process(ctx context.Context, r repository, store storage, c config, j job) (string, int64, error) {
 	for _, id := range []string{j.User, j.Task, j.Project, j.Export} {
 		if id == "" || strings.ContainsAny(id, "/\\%") || id == "." || id == ".." {

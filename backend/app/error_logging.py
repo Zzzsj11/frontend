@@ -66,8 +66,48 @@ def _redact(value: Any) -> Any:
     return value
 
 
+def diagnostic_message(status_code: int, error_type: str) -> str:
+    """Stable overview for HTTP errors, including rows written before payload minimization."""
+    if error_type == "LLMParseError":
+        return "模型返回内容解析失败"
+    if error_type == "LLMCallError":
+        return "上游模型调用失败"
+    return {
+        400: "请求格式无效",
+        401: "登录验证失败",
+        402: "余额或配额不足",
+        403: "访问受限",
+        404: "资源不存在",
+        409: "请求与当前状态冲突",
+        410: "接口已退役",
+        413: "请求内容过大",
+        422: "请求未通过校验",
+        429: "请求过于频繁",
+        500: "服务器内部错误",
+        502: "上游服务异常",
+        503: "服务暂不可用",
+        504: "上游请求超时",
+    }.get(status_code, f"请求失败（HTTP {status_code}）")
+
+
+def diagnostic_body(path: str, payload: Any, *, response: bool = False) -> dict[str, Any]:
+    """Only these account fields have a diagnostic use in HTTP logs."""
+    if not isinstance(payload, dict):
+        return {}
+    if path == "/api/auth/login":
+        keys = ("accessToken",) if response else ("username", "password")
+    elif path == "/api/auth/me" and response:
+        keys = ("username",)
+    else:
+        return {}
+    return _redact({key: payload[key] for key in keys if isinstance(payload.get(key), str)})
+
+
 def redacted_query(request: Request) -> str:
-    return urlencode([(k, "***" if k.lower().replace("_", "") in _SENSITIVE_NORMALIZED else _redact_text(v)) for k, v in request.query_params.multi_items()])[:4000]
+    numeric = {"limit", "offset", "hours", "minCount", "minMs", "history"}
+    return urlencode([(key, value if key in numeric and value.isascii() and value.isdigit() and len(value) <= 10 else "***") for key, value in request.query_params.multi_items()])[
+        :4000
+    ]
 
 
 # Bound incidental client-error writes independently of request cardinality. Repeated
@@ -108,7 +148,7 @@ async def request_payload(request: Request) -> dict[str, Any]:
         if int(request.headers.get("content-length") or 8193) > 8192:
             return {"truncated": True}
         raw = getattr(request, "_body", b"")
-        return _redact(json.loads(raw)) if raw else {}
+        return diagnostic_body(request.url.path, json.loads(raw)) if raw else {}
     except Exception:
         return {"unreadable": True}
 
@@ -189,7 +229,7 @@ async def log_background_error(
     status_code: int = 500,
     error_type: str = "LLMError",
     message: str,
-    traceback_text: str = "",
+    response_chars: int | None = None,
     project_id: str | None = None,
     project_task_id: str | None = None,
 ) -> str:
@@ -208,8 +248,8 @@ async def log_background_error(
                     status_code=status_code,
                     error_type=error_type[:160],
                     message=_redact_text(message),
-                    request_payload={"projectId": project_id, "projectTaskId": project_task_id},
-                    traceback=_redact_text(traceback_text),
+                    request_payload={"projectId": project_id, "projectTaskId": project_task_id, **({"responseChars": response_chars} if response_chars is not None else {})},
+                    traceback="",
                     client_ip=None,
                     user_agent=None,
                 )

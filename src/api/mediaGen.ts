@@ -1,3 +1,4 @@
+import type { GenerationResults } from '../types/generationJobs'
 import type { ShotGenOptions } from '../types'
 import type { ImageModelId } from '../generationModels'
 import { isH3VideoModel } from '../generationModels'
@@ -72,8 +73,7 @@ export async function generateScene(
       waitForRecoverableImage(
         job.id,
         (snapshot) => {
-          const result = snapshot.result as
-            { urls?: string[]; thumbnailUrls?: string[] } | undefined
+          const result = snapshot.result as GenerationResults['image'] | undefined
           const imageUrl = result?.urls?.[0]
           if (!imageUrl) throw new Error('场景生成成功但没有图片')
           return { imageUrl, thumbnailUrl: result.thumbnailUrls?.[0] }
@@ -164,17 +164,14 @@ export async function generateShotVideo(
   if (pendingKey) localStorage.removeItem(pendingKey)
   // 以服务端工单创建时间为准；客户端只负责逐秒展示，不自行猜测起点。
   if (job.created_at) onSubmitted?.(new Date(job.created_at * 1000).toISOString())
-  const result = await waitForJob<{
-    assetId?: string
-    coverUrl?: string
-    coverThumbnailUrl?: string
-    videoUrl: string
-    duration: number
-  }>(job.id, 7_500_000, { signal, onUpdate })
+  const result = await waitForJob<GenerationResults['video']>(job.id, 7_500_000, {
+    signal,
+    onUpdate,
+  })
   return {
     assetId: result.assetId,
     coverUrl: result.coverUrl || referenceImageUrl || '',
-    coverThumbnailUrl: result.coverThumbnailUrl,
+    coverThumbnailUrl: result.coverThumbnailUrl ?? undefined,
     videoUrl: result.videoUrl,
     duration: result.duration,
   }

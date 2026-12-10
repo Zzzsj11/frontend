@@ -14,24 +14,36 @@ STORYBOARD_OPTIONS_READ = "storyboard_options.read"
 STORYBOARD_OPTIONS_MANAGE = "storyboard_options.manage"
 
 
+async def _admin_access_by_user(db: AsyncSession, admin_ids: list[str]) -> dict[str, tuple[list[str], list[str]]]:
+    if not admin_ids:
+        return {}
+    rows = await db.execute(
+        select(UserAdminRoleModel.user_id, AdminRoleModel.code, AdminPermissionModel.code)
+        .select_from(UserAdminRoleModel)
+        .join(AdminRoleModel, AdminRoleModel.id == UserAdminRoleModel.role_id)
+        .outerjoin(AdminRolePermissionModel, and_(AdminRolePermissionModel.role_id == AdminRoleModel.id, AdminRolePermissionModel.deleted_at.is_(None)))
+        .outerjoin(AdminPermissionModel, and_(AdminPermissionModel.id == AdminRolePermissionModel.permission_id, AdminPermissionModel.deleted_at.is_(None)))
+        .where(UserAdminRoleModel.user_id.in_(admin_ids), UserAdminRoleModel.deleted_at.is_(None), AdminRoleModel.deleted_at.is_(None))
+    )
+    grouped: dict[str, tuple[set[str], set[str]]] = {}
+    for owner, role, permission in rows:
+        roles, permissions = grouped.setdefault(owner, (set(), set()))
+        roles.add(role)
+        if permission:
+            permissions.add(permission)
+    return {owner: (sorted(roles), sorted(permissions)) for owner, (roles, permissions) in grouped.items()}
+
+
 async def load_admin_access(db: AsyncSession, user: UserModel) -> tuple[list[str], list[str]]:
     if user.role != "admin":
         return [], []
-    rows = (
-        await db.execute(
-            select(AdminRoleModel.code, AdminPermissionModel.code)
-            .select_from(UserAdminRoleModel)
-            .join(AdminRoleModel, AdminRoleModel.id == UserAdminRoleModel.role_id)
-            .outerjoin(AdminRolePermissionModel, and_(AdminRolePermissionModel.role_id == AdminRoleModel.id, AdminRolePermissionModel.deleted_at.is_(None)))
-            .outerjoin(AdminPermissionModel, and_(AdminPermissionModel.id == AdminRolePermissionModel.permission_id, AdminPermissionModel.deleted_at.is_(None)))
-            .where(
-                UserAdminRoleModel.user_id == user.id,
-                UserAdminRoleModel.deleted_at.is_(None),
-                AdminRoleModel.deleted_at.is_(None),
-            )
-        )
-    ).all()
-    return sorted({role for role, _ in rows}), sorted({permission for _, permission in rows if permission})
+    return (await _admin_access_by_user(db, [user.id])).get(user.id, ([], []))
+
+
+async def attach_admin_access_many(db: AsyncSession, users: list[UserModel]) -> None:
+    access = await _admin_access_by_user(db, [user.id for user in users if user.role == "admin"])
+    for user in users:
+        user.admin_role_codes, user.admin_permissions = access.get(user.id, ([], []))
 
 
 async def attach_admin_access(db: AsyncSession, user: UserModel) -> None:

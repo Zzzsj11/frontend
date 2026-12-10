@@ -1,14 +1,10 @@
 import { ApiError, reportApiError } from '../errorBus'
 import { isPollingHeaders, recordApiTiming } from '../perf'
 import { agentTestHeaders } from './agentTestContext'
+import { currentSession, replaceSession } from './sessionLifetime'
+export { currentSession } from './sessionLifetime'
 
 let accessToken = ''
-let sessionController = new AbortController()
-export const currentSession = () => sessionController.signal
-const replaceSession = () => {
-  sessionController.abort()
-  sessionController = new AbortController()
-}
 const checkSession = (session: AbortSignal) => {
   if (session.aborted) throw new DOMException('工作区会话已切换', 'AbortError')
 }

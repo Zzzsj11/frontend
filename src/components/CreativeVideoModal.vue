@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { ApiError } from '../errorBus'
 import TextModelSelect from './TextModelSelect.vue'
-import ImageZoom from './ImageZoom.vue'
+import CreativeReferencePicker from './CreativeReferencePicker.vue'
 import BaseSelect from './base/BaseSelect.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   fetchCreativeStatus,
   optimizeCreativePrompt,
   queryCreativeOptimization,
-  uploadCreativeMedia,
   type CreativeOptimization,
   type CreativeProvider,
   type CreativeStatus,
@@ -25,18 +24,17 @@ import {
 } from '../generationModels'
 import BaseModal from './base/BaseModal.vue'
 import VideoModelSelect from './VideoModelSelect.vue'
-import AppIcon from './AppIcon.vue'
 import {
   creativeModeReady,
+  creativeMediaCounts,
   creativeReferences,
   type CreativeGenerationMode,
 } from '../utils/creativeVideo'
 
-type GenerationMode = CreativeGenerationMode
 const store = useProjectStore()
 const status = ref<CreativeStatus | null>(null)
 const provider = ref<CreativeProvider>('gemini')
-const mode = ref<GenerationMode>('reference')
+const mode = ref<CreativeGenerationMode>('reference')
 const originalPrompt = ref('')
 const optimizedPrompt = ref('')
 const mockVideo = ref(false)
@@ -48,17 +46,12 @@ const task = ref<CreativeOptimization | null>(null)
 const loading = ref(false)
 const uploading = ref(false)
 const error = ref('')
-const fileInput = ref<HTMLInputElement | null>(null)
 let open = true
 let intent: { input: string; id: string } | undefined
 const optimizing = computed(() => ['queued', 'running'].includes(task.value?.status ?? ''))
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 
-const counts = computed(() => ({
-  image: media.value.filter((item) => item.kind === 'image').length,
-  video: media.value.filter((item) => item.kind === 'video').length,
-  audio: media.value.filter((item) => item.kind === 'audio').length,
-}))
+const counts = computed(() => creativeMediaCounts(media.value))
 const canOptimize = computed(() => {
   if (!originalPrompt.value.trim() || loading.value || uploading.value || optimizing.value)
     return false
@@ -88,45 +81,11 @@ const referenceLimits = computed(() => ({
 const modeReady = computed(
   () =>
     creativeModeReady(mode.value, media.value, referenceLimits.value) &&
-    counts.value.image <= Number(videoCaps.value.referenceImage?.max ?? 6) &&
-    counts.value.video <=
-      Number((videoCaps.value.referenceVideo as { max?: number } | undefined)?.max ?? 1) &&
-    counts.value.audio <=
-      Number((videoCaps.value.referenceAudio as { max?: number } | undefined)?.max ?? 3) &&
+    counts.value.image <= referenceLimits.value.image &&
+    counts.value.video <= referenceLimits.value.video &&
+    counts.value.audio <= referenceLimits.value.audio &&
     (videoCaps.value.referenceModes as string[] | undefined)?.includes(mode.value),
 )
-const labelOf = (item: CreativeReferenceMedia, index: number) => {
-  const label = item.kind === 'image' ? '图片' : item.kind === 'video' ? '视频' : '音频'
-  return `${label}${media.value.slice(0, index + 1).filter((entry) => entry.kind === item.kind).length}`
-}
-const addFiles = async (files: File[]) => {
-  uploading.value = true
-  error.value = ''
-  try {
-    for (const file of files) {
-      const kind = file.type.startsWith('image/')
-        ? 'image'
-        : file.type.startsWith('video/')
-          ? 'video'
-          : file.type.startsWith('audio/')
-            ? 'audio'
-            : null
-      if (!kind) throw new Error(`${file.name} 不是支持的媒体格式`)
-      const limit = referenceLimits.value[kind]
-      if (counts.value[kind] >= limit) throw new Error(`${kind} 素材已达到数量上限`)
-      media.value.push(await uploadCreativeMedia(file))
-    }
-  } catch (reason) {
-    error.value = reason instanceof Error ? reason.message : '素材上传失败'
-  } finally {
-    uploading.value = false
-  }
-}
-const onFiles = async (event: Event) => {
-  const input = event.target as HTMLInputElement
-  await addFiles(Array.from(input.files || []))
-  input.value = ''
-}
 const poll = (id: string) => {
   const tick = async () => {
     if (!open || task.value?.id !== id) return
@@ -265,7 +224,7 @@ onBeforeUnmount(() => {
             { key: 'first_frame', label: '首帧生成' },
             { key: 'first_last', label: '首尾帧生成' },
             { key: 'reference', label: '多参考生成' },
-          ] as Array<{ key: GenerationMode; label: string }>"
+          ] as Array<{ key: CreativeGenerationMode; label: string }>"
           :key="item.key"
           :class="{ active: mode === item.key }"
           :disabled="!(videoCaps.referenceModes as string[] | undefined)?.includes(item.key)"
@@ -282,39 +241,13 @@ onBeforeUnmount(() => {
           placeholder="描述目标视频，并说明图片1、视频1、音频1等素材用途…"
         />
       </label>
-      <div v-if="media.length" class="reference-tags">
-        <span v-for="(item, index) in media" :key="item.url">{{ labelOf(item, index) }}</span>
-      </div>
-      <div class="media-head">
-        <b>参考素材</b
-        ><span
-          >图片 {{ counts.image }}/{{ referenceLimits.image }} · 视频 {{ counts.video }}/{{
-            referenceLimits.video
-          }}
-          · 音频 {{ counts.audio }}/{{ referenceLimits.audio }}</span
-        >
-      </div>
-      <input
-        ref="fileInput"
-        hidden
-        type="file"
-        multiple
-        accept="image/*,video/*,audio/*"
-        @change="onFiles"
+      <CreativeReferencePicker
+        v-model="media"
+        v-model:uploading="uploading"
+        :counts="counts"
+        :limits="referenceLimits"
+        @error="error = $event"
       />
-      <div class="media-strip">
-        <button class="add" :disabled="uploading" @click="fileInput?.click()">
-          <AppIcon name="plus" :size="18" />{{ uploading ? '上传中' : '添加素材' }}
-        </button>
-        <article v-for="(item, index) in media" :key="item.url">
-          <img v-if="item.kind === 'image'" :src="item.thumbnailUrl || item.url" alt="" /><ImageZoom
-            v-if="item.kind === 'image'"
-            :src="item.url"
-            :alt="`参考图片 ${index + 1}`"
-          /><span v-if="item.kind !== 'image'">{{ item.kind === 'video' ? '视频' : '音频' }}</span
-          ><button title="移除素材" @click="media.splice(index, 1)">×</button>
-        </article>
-      </div>
       <div class="settings">
         <label
           >时长

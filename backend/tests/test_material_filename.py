@@ -5,8 +5,9 @@ from urllib.parse import unquote
 
 from test_mv_export import export_case as export_case
 
-from app import domain, storage
+from app import storage
 from app.database import session_factory
+from app.material_exports import export_routes as export_export_routes
 from app.material_filename import zip_filename
 from app.models import MaterialExportModel, ProjectTaskModel
 
@@ -32,7 +33,7 @@ def test_signed_archive_uses_export_snapshot_and_handles_old_tos_records(client,
     assert client.get(endpoint).status_code == 404  # Another logged-in account.
     monkeypatch.setattr(storage, "settings", replace(storage.settings, tos_public_domain="history.example"))
     signer = AsyncMock(return_value="https://history.example/signed")
-    monkeypatch.setattr(domain, "sign_attachment_url", signer)
+    monkeypatch.setattr(export_export_routes, "sign_attachment_url", signer)
 
     async def prepare(legacy):
         async with session_factory() as db:

@@ -35,7 +35,8 @@ async def proof():
         redis,
         release_execution_lease,
     )
-    from app.worker import _claim, _claim_batch, _recover_stale
+    from app.worker_claims import _claim, _claim_batch
+    from app.worker_recovery import _recover_stale
     from sqlalchemy import select
 
     try:
@@ -257,8 +258,10 @@ async def proof():
         from dataclasses import replace
         from unittest.mock import AsyncMock, patch
 
-        from app import domain, main, usage_quota
+        from app import model_access, usage_quota
         from app.agent_attribution import attribution_context
+        from app.api import images as images_api
+        from app.api import videos as videos_api
         from app.jobs import jobs
         from app.models import (
             DailyUsageQuotaModel,
@@ -271,6 +274,7 @@ async def proof():
             StoryboardLineGenerate,
             VideoGenerationCreate,
         )
+        from app.storyboards import line_admission, line_generation
         from fastapi import HTTPException
 
         owner_id = "local-admission-user"
@@ -310,7 +314,7 @@ async def proof():
                 user = await db.get(UserModel, owner_id)
                 try:
                     if kind == "image":
-                        await main.create_image_generation(
+                        await images_api.create_image_generation(
                             ImageGenerationCreate(
                                 model="nano-banana-2.1-all-in-one", prompt="synthetic"
                             ),
@@ -318,7 +322,7 @@ async def proof():
                             db,
                         )
                     elif kind == "video":
-                        await main.create_video_generation(
+                        await videos_api.create_video_generation(
                             VideoGenerationCreate(
                                 model="doubao-seedance-2.0-all-in-one",
                                 prompt="synthetic",
@@ -329,7 +333,7 @@ async def proof():
                             db,
                         )
                     else:
-                        await domain.generate_one_storyboard_line(
+                        await line_generation.generate_one_storyboard_line(
                             "proof-storyboard",
                             "proof-line-0",
                             StoryboardLineGenerate(),
@@ -349,18 +353,23 @@ async def proof():
                 replace(usage_quota.settings, video_queue_limit_per_user=1),
             ),
             patch.object(
-                main,
+                model_access,
+                "settings",
+                replace(model_access.settings, all_in_one_api_key="fixture-only"),
+            ),
+            patch.object(
+                images_api,
                 "settings",
                 replace(
-                    main.settings,
+                    images_api.settings,
                     image_generation_concurrency=1,
                     all_in_one_api_key="fixture-only",
                 ),
             ),
             patch.object(
-                domain,
+                line_admission,
                 "settings",
-                replace(domain.settings, job_execution_mode="worker"),
+                replace(line_admission.settings, job_execution_mode="worker"),
             ),
         ):
             assert sorted(await asyncio.gather(submit("image"), submit("image"))) == [
@@ -379,7 +388,7 @@ async def proof():
             ) == [202, 429]
             async with session_factory() as db:
                 try:
-                    await domain._submit_storyboard_lines(
+                    await line_admission._submit_storyboard_lines(
                         db,
                         "proof-storyboard",
                         ["proof-line-1", "proof-line-2"],

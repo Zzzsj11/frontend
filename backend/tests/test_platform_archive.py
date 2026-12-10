@@ -37,7 +37,7 @@ async def test_platform_copy_is_bound_to_one_job_owner_and_keeps_user_destinatio
 @pytest.mark.asyncio
 async def test_video_without_verified_platform_archive_requires_reconciliation():
     from app.all_in_one import store_result
-    from app.providers import ProviderError
+    from app.media_providers.errors import ProviderError
 
     job = SimpleNamespace(id="mv-1", provider_task_id="job-1", kind="video", user_id="user1", request={})
     body = {"id": "job-1", "result": {"media": [{"url": "https://example.com/video.mp4"}]}}

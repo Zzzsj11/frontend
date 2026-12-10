@@ -4,8 +4,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app import generation_context, llm_comparison, main, prompt_optimizer, providers
+from app import config as app_config
+from app import generation_context, llm_comparison, main, prompt_optimizer
 from app.llm_policy import completion_options
+from app.media_providers import errors as media_errors
+from app.media_providers import protocols as media_protocols
 
 
 def test_retired_routes_never_call_supplier(client, monkeypatch):
@@ -19,9 +22,9 @@ async def test_legacy_model_is_rejected_before_network(monkeypatch):
     monkeypatch.setattr(llm_comparison, "settings", replace(llm_comparison.settings, llm_channel="all-in-one"))
     with pytest.raises(ValueError, match="已停用"):
         await llm_comparison.call_chat_model(model="gpt-5.5", protocol="openai", messages=[], temperature=0.2, max_tokens=100)
-    monkeypatch.setattr(providers, "settings", replace(providers.settings, llm_channel="all-in-one"))
-    for factory in (providers._video_config, providers._image_config, providers._yseeai_config, providers._toapis_config):
-        with pytest.raises(providers.ProviderError, match="已停用"):
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_channel="all-in-one"))
+    for factory in (media_protocols._video_config, media_protocols._image_config, media_protocols._yseeai_config, media_protocols._toapis_config):
+        with pytest.raises(media_errors.ProviderError, match="已停用"):
             factory()
 
 

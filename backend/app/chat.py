@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import case, select, tuple_, update
 from sqlalchemy.orm import selectinload
 
 from .config import settings
@@ -20,6 +20,10 @@ from .models import ChatMessageModel, ChatSessionModel, utcnow
 from .redis_store import append_chat_event, chat_events_after, redis
 from .token_usage import add_token_usage
 from .usage_quota import consume_daily_quota
+
+
+class ChatSessionNotFound(LookupError):
+    pass
 
 
 @dataclass
@@ -76,36 +80,57 @@ class ChatManager:
             messages=[],
         )
 
-    async def get(self, user_id: str, session_id: str) -> ChatSession | None:
-        async with session_factory() as session:
-            result = await session.execute(
-                select(ChatSessionModel)
-                .where(ChatSessionModel.id == session_id, ChatSessionModel.user_id == user_id, ChatSessionModel.deleted_at.is_(None))
-                .options(selectinload(ChatSessionModel.messages))
-            )
-            model = result.scalar_one_or_none()
-        if not model:
-            return None
-        item = self._from_model(model)
-        item.last_seq = int(await redis.get(f"chat:{session_id}:seq") or 0)
-        return item
+    @staticmethod
+    def _summaries(user_id: str):
+        model = ChatSessionModel
+        return select(model.id, model.title, model.status, model.created_at).where(model.user_id == user_id, model.deleted_at.is_(None))
 
-    async def list(self, user_id: str) -> list[dict[str, Any]]:
-        async with session_factory() as session:
-            result = await session.execute(
-                select(ChatSessionModel).where(ChatSessionModel.user_id == user_id, ChatSessionModel.deleted_at.is_(None)).order_by(ChatSessionModel.created_at.desc())
+    @staticmethod
+    def _summary(row, seq) -> dict:
+        return {"id": row.id, "title": row.title, "status": row.status, "createdAt": row.created_at.timestamp(), "lastSeq": int(seq or 0)}
+
+    async def summary(self, user_id: str, session_id: str) -> dict | None:
+        async with session_factory() as db:
+            row = (await db.execute(self._summaries(user_id).where(ChatSessionModel.id == session_id))).one_or_none()
+        return self._summary(row, await redis.get(f"chat:{session_id}:seq")) if row else None
+
+    async def list(self, user_id: str, *, limit: int | None = None, before: str | None = None) -> list[dict]:
+        model = ChatSessionModel
+        query = self._summaries(user_id).order_by(model.created_at.desc(), model.id.desc())
+        if before:
+            anchor = select(model.created_at, model.id).where(model.id == before, model.user_id == user_id).scalar_subquery()
+            query = query.where(tuple_(model.created_at, model.id) < anchor)
+        if limit is not None:
+            query = query.limit(limit)
+        async with session_factory() as db:
+            rows = (await db.execute(query)).all()
+        sequences = await redis.mget([f"chat:{row.id}:seq" for row in rows]) if rows else []
+        return [self._summary(row, seq) for row, seq in zip(rows, sequences, strict=True)]
+
+    async def history(self, user_id: str, session_id: str, *, limit: int | None, before: int | None) -> dict | None:
+        async with session_factory() as db:
+            row = (await db.execute(self._summaries(user_id).where(ChatSessionModel.id == session_id))).one_or_none()
+            if row is None:
+                return None
+            message = ChatMessageModel
+            query = select(message.id, message.role, message.content).where(message.session_id == session_id, message.deleted_at.is_(None))
+            if before is not None:
+                query = query.where(message.id < before)
+            if limit is not None:
+                newest = (await db.execute(query.order_by(message.id.desc()).limit(limit + 1))).all()
+                messages = list(reversed(newest[:limit]))
+                page = {"nextBeforeId": messages[0].id if len(newest) > limit else None}
+            else:
+                messages = (await db.execute(query.order_by(message.id))).all()
+                page = {}
+        summary = self._summary(row, await redis.get(f"chat:{session_id}:seq"))
+        return {**summary, **page, "messages": [{"role": m.role, "content": m.content} for m in messages]}
+
+    async def exists(self, user_id: str, session_id: str) -> bool:
+        async with session_factory() as db:
+            return bool(
+                await db.scalar(select(ChatSessionModel.id).where(ChatSessionModel.id == session_id, ChatSessionModel.user_id == user_id, ChatSessionModel.deleted_at.is_(None)))
             )
-            models = result.scalars().all()
-        return [
-            {
-                "id": model.id,
-                "title": model.title,
-                "status": model.status,
-                "createdAt": model.created_at.timestamp(),
-                "lastSeq": int(await redis.get(f"chat:{model.id}:seq") or 0),
-            }
-            for model in models
-        ]
 
     async def delete(self, user_id: str, session_id: str) -> bool:
         async with session_factory() as session:
@@ -121,40 +146,47 @@ class ChatManager:
         await redis.delete(f"chat:{session_id}:seq", f"chat:{session_id}:events")
         return True
 
-    async def post(self, session: ChatSession, text: str) -> int:
+    async def post(self, user_id: str, session_id: str, text: str) -> int:
         if not text.strip():
+            if not await self.exists(user_id, session_id):
+                raise ChatSessionNotFound("对话不存在")
             raise ValueError("聊天消息不能为空")
         async with session_factory() as db:
+            has_messages = select(ChatMessageModel.id).where(ChatMessageModel.session_id == session_id, ChatMessageModel.deleted_at.is_(None)).exists()
             claimed = await db.scalar(
                 update(ChatSessionModel)
-                .where(ChatSessionModel.id == session.id, ChatSessionModel.user_id == session.user_id, ChatSessionModel.deleted_at.is_(None), ChatSessionModel.status != "running")
-                .values(status="running")
+                .where(ChatSessionModel.id == session_id, ChatSessionModel.user_id == user_id, ChatSessionModel.deleted_at.is_(None), ChatSessionModel.status != "running")
+                .values(status="running", title=case((has_messages, ChatSessionModel.title), else_=text.splitlines()[0][:60]))
                 .returning(ChatSessionModel.id)
             )
             if not claimed:
+                if not await db.scalar(
+                    select(ChatSessionModel.id).where(ChatSessionModel.id == session_id, ChatSessionModel.user_id == user_id, ChatSessionModel.deleted_at.is_(None))
+                ):
+                    raise ChatSessionNotFound("对话不存在")
                 raise RuntimeError("助手仍在回复或对话已删除")
-            await consume_daily_quota(db, user_id=session.user_id, category="chat", commit=False)
-            model = await db.get(ChatSessionModel, session.id)
-            if not session.messages:
-                model.title = text.splitlines()[0][:60]
-            db.add(ChatMessageModel(session_id=session.id, role="user", content=text))
-            job = await jobs.enqueue(db, "chat", {"session_id": session.id}, user_id=session.user_id)
+            await consume_daily_quota(db, user_id=user_id, category="chat", commit=False)
+            db.add(ChatMessageModel(session_id=session_id, role="user", content=text))
+            job = await jobs.enqueue(db, "chat", {"session_id": session_id}, user_id=user_id)
+            last_seq = int(await redis.get(f"chat:{session_id}:seq") or 0)
             # Clear the previous cancellation before publishing the new job.
-            await redis.delete(f"chat:{session.id}:cancel")
+            await redis.delete(f"chat:{session_id}:cancel")
             await db.commit()
         try:
-            event = await append_chat_event(session.id, "user", {"text": text})
-            await append_chat_event(session.id, "state", {"status": "running"})
+            event = await append_chat_event(session_id, "user", {"text": text})
+            await append_chat_event(session_id, "state", {"status": "running"})
         except Exception:
             # PostgreSQL holds the message and job, even when notifications fail.
-            event = {"seq": session.last_seq}
-        await jobs.dispatch(job, lambda item: self.run_persisted(session.id, item))
+            event = {"seq": last_seq}
+        await jobs.dispatch(job, lambda item: self.run_persisted(session_id, item))
         return event["seq"]
 
     async def run_persisted(self, session_id: str, _job: Job | None = None) -> dict[str, str]:
         async with session_factory() as db:
             result = await db.execute(
-                select(ChatSessionModel).where(ChatSessionModel.id == session_id, ChatSessionModel.deleted_at.is_(None)).options(selectinload(ChatSessionModel.messages))
+                select(ChatSessionModel)
+                .where(ChatSessionModel.id == session_id, ChatSessionModel.deleted_at.is_(None))
+                .options(selectinload(ChatSessionModel.messages.and_(ChatMessageModel.deleted_at.is_(None))))
             )
             model = result.scalar_one_or_none()
         if not model:
@@ -328,13 +360,9 @@ class ChatManager:
         if task and not task.done():
             task.cancel()
 
-    async def events_after(self, user_id: str, session_id: str, after: int) -> list[dict[str, Any]]:
-        async with session_factory() as db:
-            exists = await db.scalar(
-                select(ChatSessionModel.id).where(ChatSessionModel.id == session_id, ChatSessionModel.user_id == user_id, ChatSessionModel.deleted_at.is_(None))
-            )
-        if not exists:
-            return []
+    async def events_after(self, user_id: str, session_id: str, after: int) -> list[dict[str, Any]] | None:
+        if not await self.exists(user_id, session_id):
+            return None
         return await chat_events_after(session_id, after)
 
 

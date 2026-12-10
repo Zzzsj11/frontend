@@ -11,7 +11,7 @@ from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from fastapi import HTTPException
 
-from app.admin import _validate_prompt_content
+from app.admin_routes.prompt_templates import _validate_prompt_content
 from app.models import Base, PromptTemplateModel, PromptVersionModel
 from app.prompts import DEFAULT_PROMPTS
 

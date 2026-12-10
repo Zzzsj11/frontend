@@ -258,7 +258,37 @@ def main():
         if args.mode == "build":
             return
         migrate(env)
+        if args.mode in {"migration", "middleware"}:
+            run(
+                [PYTHON, "-m", "alembic", "current", "--check-heads"],
+                cwd=ROOT / "backend",
+                env=env,
+            )
         if args.mode == "middleware":
+            with tempfile.TemporaryDirectory(prefix="mv-export-proof-") as proof:
+                manifest = Path(proof) / "manifest.json"
+                run(
+                    [PYTHON, ROOT / "scripts/local_export_worker_proof.py", manifest],
+                    cwd=ROOT,
+                    env=env,
+                )
+                run(
+                    [
+                        "go",
+                        "test",
+                        "-count=1",
+                        "-run",
+                        "^TestPostgresExportLifecycle$",
+                        "-v",
+                        ".",
+                    ],
+                    cwd=ROOT / "backend/tools/exportworker",
+                    env={
+                        **env,
+                        "GO_EXPORT_WORKER_DISPOSABLE_DB": "1",
+                        "GO_EXPORT_WORKER_MANIFEST": str(manifest),
+                    },
+                )
             run([PYTHON, ROOT / "scripts/local_middleware_proof.py"], cwd=ROOT, env=env)
             run(
                 [PYTHON, ROOT / "scripts/local_storyboard_batch_proof.py"],

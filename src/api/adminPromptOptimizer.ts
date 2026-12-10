@@ -74,7 +74,8 @@ export const createPromptOptimizerTask = (input: {
     body: JSON.stringify(input),
   })
 
-export const queryPromptOptimizerTask = (id: string) =>
+export const queryPromptOptimizerTask = (id: string, signal?: AbortSignal) =>
   apiRequest<PromptOptimizerTask>(`/admin/prompt-optimizer/tasks/${encodeURIComponent(id)}`, {
+    signal,
     headers: { 'X-Polling': '1' },
   })

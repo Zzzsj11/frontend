@@ -46,4 +46,10 @@ def test_pending_then_settled_image_is_charged_once_to_original_owner(client, mo
     assert len(matches) == 1 and matches[0]["points"] == "10.500000" and matches[0]["agentRunId"] == "bill-test"
     assert client.get("/api/admin/image-billing?username=someone-else").json() == []
     result = client.get("/api/generations/" + jid).json()["result"]
-    assert result == {"urls": ["existing"], "usage": {"input_images": 15, "platformBilling": bill}}
+    assert result == {"urls": ["existing"]}
+
+    async def durable_result():
+        async with session_factory() as db:
+            return (await db.get(GenerationJobModel, jid)).result
+
+    assert asyncio.run(durable_result()) == {"urls": ["existing"], "usage": {"input_images": 15, "platformBilling": bill}}

@@ -3,29 +3,17 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any
 
 from fastapi import Request
 from starlette.datastructures import Headers
 
 from .config import settings
 from .database import session_factory
-from .error_logging import _redact, redacted_query
+from .error_logging import diagnostic_body, redacted_query
 from .models import ApiRequestLogModel
 
 # 请求/响应体超过该阈值只记录元信息，避免大对象写库
 MAX_BODY_BYTES = 8192
-
-
-def _decode_payload(raw: bytes) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if len(raw) > MAX_BODY_BYTES:
-        return {"truncated": True, "size": len(raw)}
-    try:
-        return _redact(json.loads(raw))
-    except Exception:
-        return {"unreadable": True, "size": len(raw)}
 
 
 class RequestLogMiddleware:
@@ -40,6 +28,7 @@ class RequestLogMiddleware:
         if request.headers.get("x-polling") == "1" or not request.url.path.startswith("/api/") or (not run_id and not settings.api_request_log_all):
             return await self.app(scope, receive, send)
         start = time.perf_counter()
+        capture_account_fields = request.url.path in {"/api/auth/me", "/api/auth/login"}
         incoming, outgoing = bytearray(), bytearray()
         request_type = request.headers.get("content-type", "")
         response_type, status = "", 500
@@ -50,7 +39,7 @@ class RequestLogMiddleware:
             message = await receive()
             chunk = message.get("body", b"")
             request_size += len(chunk)
-            if "application/json" in request_type and request_size <= MAX_BODY_BYTES:
+            if capture_account_fields and "application/json" in request_type and request_size <= MAX_BODY_BYTES:
                 incoming.extend(chunk)
             return message
 
@@ -62,18 +51,23 @@ class RequestLogMiddleware:
             elif message["type"] == "http.response.body":
                 chunk = message.get("body", b"")
                 response_size += len(chunk)
-                if "application/json" in response_type and response_size <= MAX_BODY_BYTES:
+                if capture_account_fields and "application/json" in response_type and response_size <= MAX_BODY_BYTES:
                     outgoing.extend(chunk)
             await send(message)
 
         await self.app(scope, observed_receive, observed_send)
 
-        def summary(content_type, size, data):
+        def summary(content_type, size, data, *, response=False):
             if "application/json" not in content_type:
                 return {"contentType": content_type} if content_type else {}
             if size > MAX_BODY_BYTES:
                 return {"truncated": True, "size": size}
-            return _decode_payload(bytes(data))
+            if not capture_account_fields or not data:
+                return {"size": size} if size else {}
+            try:
+                return diagnostic_body(request.url.path, json.loads(data), response=response)
+            except (ValueError, UnicodeError):
+                return {"unreadable": True, "size": size}
 
         try:
             async with session_factory() as db:
@@ -84,11 +78,12 @@ class RequestLogMiddleware:
                         user_id=getattr(request.state, "user_id", None),
                         method=request.method,
                         path=request.url.path,
+                        route_template=getattr(scope.get("route"), "path", None) or "<unmatched>",
                         query_string=redacted_query(request),
                         status_code=status,
                         duration_ms=int((time.perf_counter() - start) * 1000),
                         request_payload=summary(request_type, request_size, incoming),
-                        response_body=summary(response_type, response_size, outgoing),
+                        response_body=summary(response_type, response_size, outgoing, response=True),
                         client_ip=request.client.host if request.client else None,
                     )
                 )

@@ -1,0 +1,76 @@
+.toolbar,
+.toolbar-actions,
+.search,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.list-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+.list-meta > span {
+  color: var(--text);
+  font-weight: 700;
+}
+.toolbar {
+  justify-content: space-between;
+}
+.file-input {
+  display: none;
+}
+.search-input {
+  position: relative;
+}
+.search-input input {
+  width: 280px;
+  padding-right: 38px;
+}
+.clear-search {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--text-secondary);
+  font-size: 20px;
+  line-height: 22px;
+  transform: translateY(-50%);
+}
+.clear-search:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+input {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+}
+button {
+  padding: 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+button.primary {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--surface);
+}
+.error {
+  color: var(--danger);
+}
+.notice {
+  color: var(--success);
+}

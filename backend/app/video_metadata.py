@@ -35,7 +35,7 @@ async def probe_video_url(url: str) -> dict[str, Any]:
 
 
 async def probe_video_file(path: Path) -> dict[str, Any]:
-    from .providers import _communicate_bounded
+    from app.media_providers.archive import _communicate_bounded
 
     process = await asyncio.create_subprocess_exec(
         "ffprobe",

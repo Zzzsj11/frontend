@@ -4,8 +4,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app import llm_comparison, llm_failover, storyboard_prompt, text_recovery
+from app import config as app_config
+from app import error_logging, llm_comparison, llm_failover, text_recovery
 from app.llm_policy import UncertainLlmError
+from app.storyboard_prompts import line as outline_line
+from app.storyboard_prompts import model_call
+from app.storyboard_prompts import model_call as outline_model_call
 
 
 @pytest.mark.asyncio
@@ -32,8 +36,8 @@ async def test_recovery_requires_confirmed_zero_cost_rejection(monkeypatch, stat
 
 @pytest.mark.asyncio
 async def test_safe_platform_retries_keep_gemini_and_record_each_attempt(monkeypatch):
-    settings = replace(storyboard_prompt.settings, llm_channel="all-in-one", llm_model="gemini-3.8-flash-all-in-one")
-    monkeypatch.setattr(storyboard_prompt, "settings", settings)
+    settings = replace(app_config.settings, llm_channel="all-in-one", llm_model="gemini-3.8-flash-all-in-one")
+    monkeypatch.setattr(app_config, "settings", settings)
     monkeypatch.setattr(llm_failover, "settings", replace(settings, llm_failover_enabled=False))
     error = RuntimeError("unsubmitted")
     error.status_code = 502
@@ -47,12 +51,12 @@ async def test_safe_platform_retries_keep_gemini_and_record_each_attempt(monkeyp
             return_value={"status": "FAILED", "error": "Provider connection unavailable; no supplier request submitted", "billing": {"status": "settled", "points": "0.000000"}}
         ),
     )
-    monkeypatch.setattr(storyboard_prompt, "retry_delay", AsyncMock())
+    monkeypatch.setattr(model_call, "retry_delay", AsyncMock())
     from app import text_admission
 
     monkeypatch.setattr(text_admission, "cooldown", AsyncMock())
     records = []
-    assert await storyboard_prompt._call(None, [], 1400, operation="storyboard_line", usage_records=records) == "{}"
+    assert await outline_model_call._call(None, [], 1400, operation="storyboard_line", usage_records=records) == "{}"
     assert [record["status"] for record in records] == ["error", "ok"]
     assert records[0]["requestId"] == "synthetic-platform-job"
     assert all(call.kwargs["model"] == "gemini-3.8-flash-all-in-one" for call in call.await_args_list)
@@ -76,8 +80,8 @@ async def test_model_authored_wardrobe_is_preserved_without_repair(client, monke
         kwargs["usage_records"].append({"requestId": "synthetic", "usage": {}})
         return await call(*args, **kwargs)
 
-    monkeypatch.setattr(storyboard_prompt, "_call", recorded)
-    result = await storyboard_prompt.generate_storyboard_line(
+    monkeypatch.setattr(outline_model_call, "_call", recorded)
+    result = await outline_line.generate_storyboard_line(
         source="general",
         current={"shotType": "character", "plannedDigitalHumanIds": ["a"], "outline": {"wardrobeByCharacter": {"a": "深蓝羽绒服、羊毛长裤与防滑短靴"}}},
         full_context={},
@@ -89,7 +93,7 @@ async def test_model_authored_wardrobe_is_preserved_without_repair(client, monke
 
 @pytest.mark.asyncio
 async def test_unknown_submission_is_not_retried_and_preserves_billing(monkeypatch):
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_model="gemini-3.8-flash-all-in-one"))
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_model="gemini-3.8-flash-all-in-one"))
     error = RuntimeError("uncertain submission")
     error.status_code = 502
     error.body = {"error": {"job_id": "synthetic-uncertain"}}
@@ -100,7 +104,7 @@ async def test_unknown_submission_is_not_retried_and_preserves_billing(monkeypat
     )
     records = []
     with pytest.raises(UncertainLlmError):
-        await storyboard_prompt._call(None, [], 1400, operation="storyboard_line", usage_records=records)
+        await outline_model_call._call(None, [], 1400, operation="storyboard_line", usage_records=records)
     call.assert_awaited_once()
     assert records[0]["requestId"] == "synthetic-uncertain"
     assert records[0]["usage"]["platformBilling"]["status"] == "reserved"
@@ -109,7 +113,7 @@ async def test_unknown_submission_is_not_retried_and_preserves_billing(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [401, 403])
 async def test_settled_provider_auth_failure_stops_without_uncertain_billing(monkeypatch, status):
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_model="gemini-3.8-flash-all-in-one"))
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_model="gemini-3.8-flash-all-in-one"))
     error = RuntimeError("provider rejected")
     error.status_code = 502
     error.body = {"error": {"job_id": "synthetic-rejected"}}
@@ -122,10 +126,10 @@ async def test_settled_provider_auth_failure_stops_without_uncertain_billing(mon
             return_value={"status": "FAILED", "billing": {"status": "settled", "points": "0.000000"}, "error": f"Provider HTTP {status}: Provider rejected the chat request"}
         ),
     )
-    monkeypatch.setattr(storyboard_prompt, "log_background_error", AsyncMock())
+    monkeypatch.setattr(error_logging, "log_background_error", AsyncMock())
     records = []
     with pytest.raises(RuntimeError, match="鉴权或额度异常，本次未计费") as rejected:
-        await storyboard_prompt._call(None, [], 1400, operation="storyboard_line", usage_records=records)
+        await outline_model_call._call(None, [], 1400, operation="storyboard_line", usage_records=records)
     assert not isinstance(rejected.value, UncertainLlmError)
     call.assert_awaited_once()
     assert records[0]["requestId"] == "synthetic-rejected"

@@ -93,7 +93,13 @@ def wait_for_outline(client, task_id: str) -> dict:
 def test_complete_api_user_journey(client, monkeypatch, tmp_path) -> None:
     from unittest.mock import AsyncMock
 
-    from app import domain, main, video_metadata
+    from app import jobs as jobs_module
+    from app import video_metadata
+    from app.api import ass_import as ass_import_api
+    from app.api import images as images_api
+    from app.api import videos as videos_api
+    from app.material_exports import legacy_archive
+    from app.storyboards import ass_execution, line_execution
 
     monkeypatch.setattr(video_metadata, "probe_video_url", AsyncMock(return_value={}))
 
@@ -110,14 +116,17 @@ def test_complete_api_user_journey(client, monkeypatch, tmp_path) -> None:
                 progress_callback(len(self.objects[key]), len(self.objects[key]))
             return f"https://tos.test/{key}"
 
+    from app.api import uploads
+
     storage = MemoryStorage()
-    monkeypatch.setattr(main, "get_storage", lambda: storage)
-    monkeypatch.setattr(domain, "get_storage", lambda: storage)
+    monkeypatch.setattr(uploads, "get_storage", lambda: storage)
+    monkeypatch.setattr(ass_import_api, "get_storage", lambda: storage)
+    monkeypatch.setattr(legacy_archive, "get_storage", lambda: storage)
 
     async def fake_audio_duration(_content):
         return 218.5
 
-    monkeypatch.setattr(main, "probe_audio_duration", fake_audio_duration)
+    monkeypatch.setattr(ass_import_api, "probe_audio_duration", fake_audio_duration)
 
     async def fake_storyboard_line(**kwargs):
         assert kwargs["current"]["lyrics"] == "First line Second line"
@@ -142,23 +151,23 @@ def test_complete_api_user_journey(client, monkeypatch, tmp_path) -> None:
 
     async def fake_image(payload, job):
         assert payload.prompt == "sunlit room"
-        await main.jobs.update_progress(job, 50)
+        await jobs_module.jobs.update_progress(job, 50)
         return {"urls": ["https://tos.test/images/scene.png"]}
 
     async def fake_video(payload, job):
         assert payload.image_urls == ["https://tos.test/images/scene.png"]
         assert payload.ratio == "16:9"
-        await main.jobs.update_progress(job, 60)
+        await jobs_module.jobs.update_progress(job, 60)
         return {
             "videoUrl": "https://tos.test/videos/shot.mp4",
             "coverUrl": "https://tos.test/images/scene.png",
             "duration": payload.duration,
         }
 
-    monkeypatch.setattr(domain, "generate_storyboard_line", fake_storyboard_line)
-    monkeypatch.setattr(domain, "generate_ass_story_outline", fake_outline)
-    monkeypatch.setattr(main, "generate_image", fake_image)
-    monkeypatch.setattr(main, "generate_video", fake_video)
+    monkeypatch.setattr(line_execution, "generate_storyboard_line", fake_storyboard_line)
+    monkeypatch.setattr(ass_execution, "generate_ass_story_outline", fake_outline)
+    monkeypatch.setattr(images_api, "generate_image", fake_image)
+    monkeypatch.setattr(videos_api, "generate_video", fake_video)
 
     health = client.get("/api/health")
     assert health.status_code == 200
@@ -269,7 +278,7 @@ def test_complete_api_user_journey(client, monkeypatch, tmp_path) -> None:
             await progress_callback(len(b"video-bytes"), len(b"video-bytes"))
         return url, "video/mp4", len(b"video-bytes")
 
-    monkeypatch.setattr(domain, "download_public_url_to_path", fake_download_to_path)
+    monkeypatch.setattr(legacy_archive, "download_public_url_to_path", fake_download_to_path)
     exported = client.post(f"/api/tasks/{storyboard.json()['taskId']}/material-exports")
     assert exported.status_code == 202, exported.text
     export_job = wait_for_job(client, exported.json()["jobId"])
@@ -375,11 +384,11 @@ def test_task_video_slots_stop_at_one_hundred(client) -> None:
 
 
 def test_ass_import_rejects_overlong_storyboard_before_storage(client, monkeypatch) -> None:
-    from app import main
+    from app.api import ass_import as ass_import_api
 
     project_id = client.post("/api/projects", json={"name": "ASS video slot limit"}).json()["id"]
-    monkeypatch.setattr(main, "group_cues", lambda _: [{}] * 101)
-    monkeypatch.setattr(main, "get_storage", lambda: (_ for _ in ()).throw(AssertionError("unexpected upload")))
+    monkeypatch.setattr(ass_import_api, "group_cues", lambda _: [{}] * 101)
+    monkeypatch.setattr(ass_import_api, "get_storage", lambda: (_ for _ in ()).throw(AssertionError("unexpected upload")))
     response = client.post(
         "/api/storyboards/ass",
         data={"project_id": project_id, "song_id": "10012204", "digital_human_ids": "[]"},
@@ -390,13 +399,14 @@ def test_ass_import_rejects_overlong_storyboard_before_storage(client, monkeypat
 
 
 def test_ass_storyboard_generates_each_lyric_and_long_gap_with_full_context(client, monkeypatch) -> None:
-    from app import domain, main
+    from app.api import ass_import as ass_import_api
+    from app.storyboards import ass_execution, line_execution
 
     class MemoryStorage:
         async def put_bytes(self, key, content, content_type=None):
             return f"https://tos.test/{key}"
 
-    monkeypatch.setattr(main, "get_storage", lambda: MemoryStorage())
+    monkeypatch.setattr(ass_import_api, "get_storage", lambda: MemoryStorage())
     received = []
 
     async def fake_line(**kwargs):
@@ -411,8 +421,8 @@ def test_ass_storyboard_generates_each_lyric_and_long_gap_with_full_context(clie
             await asyncio.sleep(0.01)
         return outline_result(kwargs["segments"], [])
 
-    monkeypatch.setattr(domain, "generate_storyboard_line", fake_line)
-    monkeypatch.setattr(domain, "generate_ass_story_outline", fake_outline)
+    monkeypatch.setattr(line_execution, "generate_storyboard_line", fake_line)
+    monkeypatch.setattr(ass_execution, "generate_ass_story_outline", fake_outline)
     project_id = client.post("/api/projects", json={"name": "Progressive ASS"}).json()["id"]
     content = b"""[Script Info]\nScript Type: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,First\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Second\n"""
     prepared = client.post(

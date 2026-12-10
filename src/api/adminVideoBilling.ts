@@ -1,3 +1,4 @@
+import type { GenerationResults } from '../types/generationJobs'
 import { apiRequest } from './client'
 
 export interface VideoBillingItem {
@@ -113,7 +114,7 @@ export const getVideoBillingReconcileJob = (jobId: string) =>
     status: string
     progress: number
     error?: string
-    result?: { processed: number; priced: number; failed: number }
+    result?: GenerationResults['billing_reconcile']
   }>(`/generations/${encodeURIComponent(jobId)}`, { headers: { 'X-Polling': '1' } })
 
 export const getVideoBillingDetail = (id: string) =>

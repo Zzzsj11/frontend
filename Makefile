@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: lock-backend setup dev dev-web stop lint lint-frontend lint-backend test test-backend test-frontend test-e2e smoke smoke-backend smoke-frontend smoke-real migration-check migration-head-check test-middleware build docker-build preflight preflight-lite remote-test
+.PHONY: lock-backend setup dev dev-web stop lint lint-frontend lint-backend test test-backend test-frontend test-e2e smoke smoke-backend smoke-frontend smoke-real migration-check migration-head-check test-middleware test-export-worker build docker-build preflight preflight-lite remote-test
 lock-backend:
 	backend/.venv/bin/pip-compile --no-emit-index-url --no-emit-trusted-host --output-file backend/requirements.lock backend/requirements.txt
 setup:
@@ -19,8 +19,8 @@ lint-frontend:
 lint-backend:
 	cd backend && .venv/bin/ruff check app tests migrations
 	cd backend && .venv/bin/ruff format --check app tests migrations
-	backend/.venv/bin/ruff check scripts/local_runtime.py scripts/local_middleware_proof.py scripts/preflight.py scripts/release_bundle.py scripts/rollout_state.py
-	backend/.venv/bin/ruff format --check scripts/local_runtime.py scripts/local_middleware_proof.py scripts/preflight.py scripts/release_bundle.py scripts/rollout_state.py
+	backend/.venv/bin/ruff check scripts/local_runtime.py scripts/local_middleware_proof.py scripts/local_export_worker_proof.py scripts/preflight.py scripts/release_bundle.py scripts/rollout_state.py
+	backend/.venv/bin/ruff format --check scripts/local_runtime.py scripts/local_middleware_proof.py scripts/local_export_worker_proof.py scripts/preflight.py scripts/release_bundle.py scripts/rollout_state.py
 test: test-backend test-frontend
 test-backend:
 	cd backend && .venv/bin/pytest -q --cov=app --cov-report=term-missing --cov-fail-under=55
@@ -45,6 +45,8 @@ docker-build:
 	python3 scripts/local_runtime.py build
 migration-head-check:
 	python3 scripts/local_runtime.py heads
+test-export-worker:
+	cd backend/tools/exportworker && go test ./...
 test-middleware:
 	python3 scripts/local_runtime.py middleware
 # Native checks first; real PostgreSQL/Redis are disposable and never reused.

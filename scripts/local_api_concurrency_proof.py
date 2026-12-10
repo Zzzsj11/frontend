@@ -1,4 +1,4 @@
-"""Exercise credential rotation and open SSE requests on one disposable PostgreSQL database."""
+"""Exercise concurrent API requests on one disposable PostgreSQL database."""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from uuid import uuid4
 import asyncpg
 import httpx
 import local_runtime
+from local_admin_api_proof import (
+    assert_comparisons_release_pool,
+    assert_single_billing_reconciliation,
+)
 
 ROLE = "mv-local@proof"
 SECRET = "synthetic-reserved:%@/?#"
@@ -65,7 +69,7 @@ async def waiting_for_user_row(connection):
 
 
 async def assert_rotation_order(app, sessions, observer, first_path, batch_headers):
-    from app import main
+    from app.api import accounts as accounts_api
     from app.auth import hash_password
     from app.models import UserModel
 
@@ -88,7 +92,7 @@ async def assert_rotation_order(app, sessions, observer, first_path, batch_heade
         initial = await login(owner, username)
         assert initial.status_code == 200, initial.status_code
         entered, release = asyncio.Event(), asyncio.Event()
-        issue = main.issue_tokens
+        issue = accounts_api.issue_tokens
 
         async def paused_at_issue(user, request, response, db):
             if request.url.path == first_path:
@@ -103,7 +107,7 @@ async def assert_rotation_order(app, sessions, observer, first_path, batch_heade
                 json={"current_password": ORIGINAL, "new_password": REPLACEMENT},
             )
 
-        with patch.object(main, "issue_tokens", paused_at_issue):
+        with patch.object(accounts_api, "issue_tokens", paused_at_issue):
             calls = {
                 "login": lambda: login(contender, username),
                 "change-password": change,
@@ -280,6 +284,16 @@ async def exercise():
     }
     try:
         assert await conn.fetchval("SELECT version_num FROM alembic_version")
+        admin_headers = await assert_single_billing_reconciliation(
+            app, database.session_factory, conn, headers, ORIGINAL
+        )
+        print(
+            "PASS: two concurrent administrators shared one billing reconciliation; a terminal job allowed a fresh run"
+        )
+        await assert_comparisons_release_pool(app, admin_headers)
+        print(
+            "PASS: two paused admin comparisons in a two-connection pool allowed an authenticated read"
+        )
         for path in ("/api/auth/login", "/api/auth/change-password"):
             user, auth = await assert_rotation_order(
                 app, database.session_factory, conn, path, headers

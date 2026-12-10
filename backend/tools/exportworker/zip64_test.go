@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+// 验证只有预算足够的成员使用内存，其他成员能够落盘。
 func TestEntrySpillsWhenMemoryBudgetIsExhausted(t *testing.T) {
 	payload := bytes.Repeat([]byte("a"), 128)
 	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
@@ -51,6 +52,7 @@ func TestEntrySpillsWhenMemoryBudgetIsExhausted(t *testing.T) {
 	}
 }
 
+// 验证组内可上报进度，而且下一组要等待本组已发出的上传。
 func TestVideoArchiveWaitsForFirstFiftyParts(t *testing.T) {
 	payload := bytes.Repeat([]byte("a"), 100<<10)
 	var mu sync.Mutex
@@ -163,6 +165,7 @@ func TestVideoArchiveWaitsForFirstFiftyParts(t *testing.T) {
 	}
 }
 
+// 验证 ZIP64 目录可以描述和读取超过传统 32 位大小限制的条目。
 func TestZIP64ReadsEntryBeyondFourGiB(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "sparse-zip64")
 	if err != nil {

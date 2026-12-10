@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { apiRequest } from '../api/client'
-const channelRequests = new Map<string, Promise<void>>()
+import { currentSession } from '../api/sessionLifetime'
+
+const sessionRequests = new WeakMap<AbortSignal, Map<string, Promise<void>>>()
 
 export type GenerationModality = 'text' | 'image' | 'video'
 export interface GenerationSelection {
@@ -40,6 +42,12 @@ export const useGenerationPreferences = defineStore('generationPreferences', {
     },
     async loadChannels(model: string) {
       const owner = this.ownerId
+      const session = currentSession()
+      let channelRequests = sessionRequests.get(session)
+      if (!channelRequests) {
+        channelRequests = new Map()
+        sessionRequests.set(session, channelRequests)
+      }
       const key = `${owner}:${model}`
       const pending = channelRequests.get(key)
       if (pending) return pending
@@ -47,7 +55,7 @@ export const useGenerationPreferences = defineStore('generationPreferences', {
         const result = await apiRequest<{ channels: GenerationChannel[] }>(
           `/model-options/${encodeURIComponent(model)}/channels`,
         )
-        if (this.ownerId !== owner) return
+        if (session.aborted || this.ownerId !== owner) return
         this.channels[model] = result.channels
           .filter((channel) => channel.available)
           .sort((a, b) => a.priority - b.priority)

@@ -14,14 +14,23 @@ import uuid
 from openai import AsyncOpenAI
 from sqlalchemy import select
 
+from app.agent_attribution import attribution_context
 from app.config import settings
 from app.database import session_factory
 from app.models import GenerationJobModel, LlmCallLogModel, UserModel, utcnow
-from app.storyboard_prompt import _check_general_outline_v2, _extract_json
+from app.storyboard_prompts.contract import _extract_json
+from app.storyboard_prompts.general_structure import _check_general_outline_v2
 from app.token_usage import add_llm_call_log, add_token_usage
 
 
 async def run(args):
+    if not args.run_id or not args.run_id.strip() or len(args.run_id) > 160 or args.run_id.strip() != args.run_id:
+        raise ValueError("Provide a non-empty Agent run ID of at most 160 characters with no surrounding whitespace")
+    with attribution_context("agent_test", "code-agent", args.run_id, args.run_id):
+        return await evaluate(args)
+
+
+async def evaluate(args):
     headers = {"X-Agent-Name": "code-agent", "X-Agent-Run-Id": args.run_id, "X-Test-Run-Id": args.run_id}
     async with session_factory() as db:
         source = (
@@ -68,6 +77,7 @@ async def run(args):
             generation_origin="agent_test",
             agent_name="code-agent",
             agent_run_id=args.run_id,
+            test_run_id=args.run_id,
             started_at=utcnow(),
             request={"model": args.model, "sourceJobId": args.source_job, "agentHeaders": headers, "maxCompletionTokens": 8192, "reasoningEffort": "low"},
         )

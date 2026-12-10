@@ -9,6 +9,8 @@
 const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
 export function isRemoteRunRequested(): boolean {
+  if (process.env.REAL_E2E_PHASE === 'general-export' && process.env.REMOTE_API_BASE_URL)
+    return true
   return ['REMOTE_FRONTEND_E2E', 'REMOTE_API_E2E', 'ADMIN_API_E2E', 'ADMIN_CONSOLE_E2E'].some(
     (name) => process.env[name] === '1',
   )

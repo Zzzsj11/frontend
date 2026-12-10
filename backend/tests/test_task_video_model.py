@@ -130,7 +130,7 @@ def test_stale_preview_and_incompatible_reference_are_atomic(client, model_case)
 def test_hidden_model_rejected_and_stale_generation_stopped_before_provider(client, model_case, monkeypatch):
     from sqlalchemy import select
 
-    from app import main
+    from app import jobs as jobs_module
     from app.models import AiModelModel
 
     _, headers, task_id = model_case
@@ -152,7 +152,7 @@ def test_hidden_model_rejected_and_stale_generation_stopped_before_provider(clie
     async def forbidden(*args, **kwargs):
         raise AssertionError("stale configuration must not enqueue or call supplier")
 
-    monkeypatch.setattr(main.jobs, "enqueue", forbidden)
+    monkeypatch.setattr(jobs_module.jobs, "enqueue", forbidden)
     response = client.post(
         "/api/generations/videos",
         headers=headers,

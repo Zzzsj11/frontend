@@ -8,6 +8,7 @@ import {
   type ChatComparisonResult,
 } from '../api/adminChatComparison'
 import AdminChatComparisonResults from './AdminChatComparisonResults.vue'
+import ChatComparisonModelPicker from './ChatComparisonModelPicker.vue'
 
 const channels = ref<Record<string, string | null>>({})
 const models = ref<ChatComparisonModel[]>([])
@@ -27,11 +28,6 @@ const results = ref<ChatComparisonResult[]>([])
 const canRun = computed(
   () => prompt.value.trim().length > 0 && selectedModels.value.length > 0 && !loading.value,
 )
-const groupedModels = computed(() => ({
-  openai: models.value.filter((item) => item.protocol === 'openai'),
-  anthropic: models.value.filter((item) => item.protocol === 'anthropic'),
-}))
-
 const loadModels = async () => {
   loadingModels.value = true
   error.value = ''
@@ -46,19 +42,6 @@ const loadModels = async () => {
   } finally {
     loadingModels.value = false
   }
-}
-
-const toggleModel = (code: string) => {
-  if (selectedModels.value.includes(code)) {
-    selectedModels.value = selectedModels.value.filter((item) => item !== code)
-    return
-  }
-  if (selectedModels.value.length >= 6) {
-    error.value = '单次最多选择 6 个模型'
-    return
-  }
-  error.value = ''
-  selectedModels.value = [...selectedModels.value, code]
 }
 
 const run = async () => {
@@ -113,43 +96,12 @@ onMounted(loadModels)
         />
       </label>
 
-      <fieldset class="model-picker" :disabled="loadingModels || loading">
-        <legend>选择模型</legend>
-        <div class="model-group">
-          <b>OpenAI 兼容协议</b>
-          <div class="model-grid">
-            <button
-              v-for="model in groupedModels.openai"
-              :key="model.code"
-              type="button"
-              class="model-option"
-              :class="{ selected: selectedModels.includes(model.code) }"
-              :aria-pressed="selectedModels.includes(model.code)"
-              @click="toggleModel(model.code)"
-            >
-              <span>{{ model.name }}</span
-              ><small>{{ model.code }}</small>
-            </button>
-          </div>
-        </div>
-        <div class="model-group">
-          <b>Anthropic Messages 协议</b>
-          <div class="model-grid">
-            <button
-              v-for="model in groupedModels.anthropic"
-              :key="model.code"
-              type="button"
-              class="model-option"
-              :class="{ selected: selectedModels.includes(model.code) }"
-              :aria-pressed="selectedModels.includes(model.code)"
-              @click="toggleModel(model.code)"
-            >
-              <span>{{ model.name }}</span
-              ><small>{{ model.code }}</small>
-            </button>
-          </div>
-        </div>
-      </fieldset>
+      <ChatComparisonModelPicker
+        v-model="selectedModels"
+        :models="models"
+        :disabled="loadingModels || loading"
+        @error="error = $event"
+      />
       <AdminComparisonChannels
         v-model="channels"
         :models="models.filter((model) => selectedModels.includes(model.code))"
@@ -234,39 +186,6 @@ textarea:focus,
 input:focus {
   border-color: var(--primary);
   outline: none;
-}
-.model-picker {
-  margin-top: 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 14px;
-}
-.model-group + .model-group {
-  margin-top: 14px;
-}
-.model-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 8px;
-  margin-top: 8px;
-}
-.model-option {
-  display: grid;
-  gap: 3px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  padding: 10px;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-}
-.model-option:hover {
-  border-color: var(--primary);
-}
-.model-option.selected {
-  border-color: var(--primary);
-  background: var(--primary-light);
 }
 .actions {
   justify-content: flex-end;

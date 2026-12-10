@@ -67,12 +67,13 @@ def test_parallel_lite_then_full_reuses_passed_native_gates_and_preserves_output
     monkeypatch.setattr(preflight.subprocess, "run", invoke)
     monkeypatch.setattr(sys, "argv", ["preflight", "lite"])
     preflight.main()
+    assert "test-export-worker" in calls
     calls.clear()
     monkeypatch.setattr(sys, "argv", ["preflight", "full"])
     preflight.main()
     assert calls == ["test-middleware"]
     result = json.loads((preflight.CACHE / "passed.json").read_text())
-    assert result["mode"] == "full" and sum(stage["reused"] for stage in result["stages"]) == 6
+    assert result["mode"] == "full" and sum(stage["reused"] for stage in result["stages"]) == 7
     calls.clear()
     (checkout / "dist/index.html").write_text("foreign build")
     (checkout / "backend/.coverage").unlink()

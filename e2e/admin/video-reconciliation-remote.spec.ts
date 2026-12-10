@@ -54,7 +54,16 @@ test('test server: original-video recovery and duplicate-submit guard', async ({
       )
       .toBe('succeeded')
     const job = await (await request.get(`/api/generations/${f.jobId}`, { headers: auth })).json()
-    expect(job.provider_task_id).toBe(f.platformId)
+    expect(job).not.toHaveProperty('provider_task_id')
+    const diagnostics = await request.get('/api/admin/jobs', {
+      headers: auth,
+      params: { q: f.jobId },
+    })
+    expect(diagnostics.ok()).toBeTruthy()
+    const { items } = await diagnostics.json()
+    expect(items.find((item: { id: string }) => item.id === f.jobId)?.providerTaskId).toBe(
+      f.platformId,
+    )
     expect(job.result.videoUrl).toBeTruthy()
     expect((await request.get(job.result.videoUrl)).ok()).toBeTruthy()
     expect((await request.get(job.result.coverUrl)).ok()).toBeTruthy()

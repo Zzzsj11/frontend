@@ -20,7 +20,10 @@ def test_api_errors_are_logged_with_tracking_code_and_redaction(client) -> None:
     item = next(value for value in logs if value["errorCode"] == response.json()["errorCode"])
     assert item["path"] == "/api/auth/login"
     assert item["statusCode"] == 401
-    assert item["requestPayload"]["password"] == "***"
+    assert {"requestPayload", "traceback", "clientIp", "queryString"}.isdisjoint(item)
+    detail = client.get(f"/api/admin/api-errors/{item['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["requestPayload"]["password"] == "***"
 
 
 def test_auth_me_and_refresh(client) -> None:
@@ -88,12 +91,12 @@ def test_upload_rejects_unsupported_or_mismatched_media(client) -> None:
 
 
 def test_account_balance_endpoint(client, monkeypatch) -> None:
-    from app import main
+    from app.api import accounts as accounts_api
 
     async def fake_balance(force=False):
         return {"available": True, "balance": "287.391936", "balanceDisplay": "287.39", "currency": "credits", "updatedAt": "2026-08-07T00:00:00Z", "message": None}
 
-    monkeypatch.setattr(main, "query_provider_balances", fake_balance)
+    monkeypatch.setattr(accounts_api, "query_provider_balances", fake_balance)
     response = client.get("/api/account/balance?force=true")
     assert response.status_code == 200
     assert response.json()["balanceDisplay"] == "287.39"
@@ -160,3 +163,25 @@ def test_logout_isolates_login_sessions_even_after_rotation(client):
     finally:
         first.close()
         second.close()
+
+
+def test_regular_auth_checks_family_in_same_narrow_query(client):
+    from sqlalchemy import event
+    from test_multi_user import create_and_login_user
+
+    from app.database import engine
+
+    _, headers = create_and_login_user(client, "auth-principal")
+    statements = []
+
+    def capture(conn, cursor, statement, params, ctx, many):
+        if statement.lstrip().upper().startswith("SELECT") and ("FROM users" in statement or "FROM refresh_tokens" in statement):
+            statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        assert client.get("/api/sidebar/video-progress", headers=headers).status_code == 200
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
+    assert len(statements) == 1 and "EXISTS" in statements[0]
+    assert "users.password_hash" not in statements[0] and "users.generation_preferences" not in statements[0]

@@ -1,6 +1,6 @@
 # 本地开发
 
-优先使用本机 Node.js 22、Python 3.12（与生产镜像一致）和浏览器。静态检查、单测、前端构建及 mock 浏览器验收不需要 Docker；真实 PostgreSQL/Redis 集成验收及完整本地应用才按需使用 Docker Desktop。
+优先使用本机 Node.js 22、Python 3.12（与生产镜像一致）和浏览器。轻量和完整预检使用 Go 1.24 或以上运行素材导出 Worker 测试。静态检查、单测、前端构建及 mock 浏览器验收不需要 Docker；真实 PostgreSQL/Redis 集成验收及完整本地应用才按需使用 Docker Desktop。
 
 ```bash
 npm ci
@@ -20,7 +20,7 @@ make preflight         # 追加临时 PostgreSQL/Redis 集成验收
 
 | 入口                     | 运行方式                                           | 结束后                              |
 | ------------------------ | -------------------------------------------------- | ----------------------------------- |
-| `make preflight-lite`    | 本机 Python/Node；pytest 使用临时 SQLite/fakeredis | 删除测试数据库，不创建容器          |
+| `make preflight-lite`    | 本机 Python/Node/Go；pytest 使用临时 SQLite/fakeredis | 删除测试数据库，不创建容器          |
 | `npm run test:e2e:smoke` | Playwright 自动启动 Vite，使用 mock API            | 关闭临时服务与浏览器                |
 | `make migration-check`   | 临时 PostgreSQL，完整 Alembic 升级                 | 删除容器、网络与测试数据            |
 | `make test-middleware`   | 临时 PostgreSQL/Redis，验证并发领取与租约恢复      | 删除容器、网络与测试数据            |

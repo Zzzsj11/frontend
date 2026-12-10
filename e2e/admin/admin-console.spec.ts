@@ -112,8 +112,31 @@ test('administrator can inspect dashboard, models, errors and audit logs', async
   await expect(page.getByText('生成来源')).toBeVisible()
   await expect(page.getByRole('heading', { name: '输出提示词' })).toBeVisible()
   await page.getByRole('button', { name: '关闭' }).click()
+  const headers = {
+    ...agentTestHeaders(runId),
+    Authorization: `Bearer ${(await (await login).json()).accessToken}`,
+  }
+  const missing = await page.request.get(`/api/admin/api-errors/missing-${runId}`, { headers })
+  expect(missing.status()).toBe(404)
+  const { errorCode } = await missing.json()
+  await expect
+    .poll(async () => {
+      const log = await page.request.get('/api/admin/api-errors?limit=50', { headers })
+      const row = (await log.json()).items.find(
+        (item: { errorCode: string }) => item.errorCode === errorCode,
+      )
+      if (row) expect(row).not.toHaveProperty('requestPayload')
+      return Boolean(row)
+    })
+    .toBe(true)
   await page.getByRole('button', { name: '错误日志' }).click()
   await expect(page.getByRole('heading', { name: '错误日志' })).toBeVisible()
+  const errorRow = page.getByRole('row').filter({ hasText: errorCode })
+  await errorRow.getByRole('button', { name: '详情' }).click()
+  const dialog = page.getByRole('dialog', { name: '错误详情' })
+  await expect(dialog.getByText(errorCode, { exact: false })).toBeVisible()
+  await expect(dialog.getByRole('heading', { name: '请求诊断' })).toBeVisible()
+  await page.keyboard.press('Escape')
   await page.getByRole('button', { name: '操作审计' }).click()
   await expect(page.getByRole('heading', { name: '操作审计' })).toBeVisible()
   await page.getByRole('button', { name: '服务器监控' }).click()

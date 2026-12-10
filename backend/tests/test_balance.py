@@ -403,3 +403,38 @@ async def test_runninghub_batch_is_excluded_from_cost_and_balance_check(monkeypa
     monkeypatch.setattr(balance, "query_provider_balances", should_not_query)
     estimate = await balance.ensure_video_batch_balance([SimpleNamespace(duration=10, model="minimax-h3-runninghub")])
     assert estimate == {"estimatedCost": 0, "availableBalance": -1.0, "providerEstimates": {}}
+
+
+@pytest.mark.asyncio
+async def test_platform_credit_cache_coalesces_and_isolates_environment_and_key(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    settings = SimpleNamespace(all_in_one_base_url="https://test.invalid", all_in_one_api_key="fixture")
+    fetch = AsyncMock(return_value={"available": True, "remaining": "10"})
+    monkeypatch.setattr(balance, "settings", settings)
+    monkeypatch.setattr(balance, "_credits_cache", None)
+    monkeypatch.setattr(balance, "_fetch_all_in_one_credits", fetch)
+    await asyncio.gather(*(balance.query_all_in_one_credits(force=True) for _ in range(6)))
+    assert fetch.await_count == 1
+    settings.all_in_one_api_key = "rotated"
+    await balance.query_all_in_one_credits()
+    settings.all_in_one_base_url = "https://another.invalid"
+    await balance.query_all_in_one_credits()
+    assert fetch.await_count == 3
+
+
+def test_only_super_admin_sees_shared_credit_breakdown(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from test_multi_user import create_and_login_user
+
+    from app.api import accounts
+
+    credits = dict(
+        available=True, remaining="10", remainingDisplay="10.00", updatedAt="2026-12-10", monthlyPoints="50", spentPoints="40", reservedPoints="0", keyMasked="fixture***"
+    )
+    monkeypatch.setattr(accounts, "query_all_in_one_credits", AsyncMock(return_value=credits))
+    assert client.get("/api/account/all-in-one-credits").json() == credits
+    _, headers = create_and_login_user(client, "credit-read")
+    public = client.get("/api/account/all-in-one-credits?force=true", headers=headers).json()
+    assert public == {key: credits[key] for key in ("available", "remaining", "remainingDisplay", "updatedAt")}

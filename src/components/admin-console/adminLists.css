@@ -1,0 +1,133 @@
+.action {
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--primary);
+  color: var(--palette-ffffff);
+  padding: 7px 14px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.action:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+.table-wrap {
+  overflow: auto;
+  background: var(--admin-surface);
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-card);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th,
+td {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+th {
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+  font-weight: 600;
+}
+tbody tr:hover {
+  background: var(--surface-muted);
+}
+.status {
+  padding: 3px 8px;
+  background: var(--success-light);
+  color: var(--success);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-sm);
+}
+.slow {
+  color: var(--warning);
+  font-weight: 600;
+}
+.empty {
+  padding: 28px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+.error {
+  padding: 10px 14px;
+  background: var(--danger-light);
+  border-radius: var(--radius-sm);
+  color: var(--danger);
+  font-size: 13px;
+}
+.notice {
+  padding: 10px 14px;
+  background: var(--success-light);
+  border-radius: var(--radius-sm);
+  color: var(--success);
+  font-size: 13px;
+}
+.stale-flag {
+  color: var(--warning);
+  font-weight: 600;
+}
+.pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.filters {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.quota-field,
+.user-quota-editor label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.filters .quota-field input,
+.user-quota-editor input {
+  width: 76px;
+  min-width: 0;
+}
+td:last-child {
+  max-width: none;
+  overflow: visible;
+}
+.user-quota-editor {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 8px;
+}
+.pager-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 10px;
+}
+.filters input {
+  padding: 8px 12px;
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  min-width: 200px;
+}
+.filters input:focus {
+  outline: none;
+  border-color: var(--primary);
+}

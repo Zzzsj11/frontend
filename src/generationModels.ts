@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import { apiRequest } from './api/client'
+import { currentSession } from './api/sessionLifetime'
 
 export type ImageModelId = string
 export type VideoModelId = string
@@ -169,11 +170,29 @@ export function assertGenerationModelAvailable(
 }
 
 let loaded = false
+let catalogSession: AbortSignal | undefined
+
+function resetCatalog() {
+  loaded = false
+  IMAGE_MODEL_OPTIONS.splice(0, IMAGE_MODEL_OPTIONS.length, {
+    value: DEFAULT_IMAGE_MODEL,
+    label: 'Nano Banana 2.1',
+  })
+  VIDEO_MODEL_OPTIONS.splice(0, VIDEO_MODEL_OPTIONS.length, {
+    value: DEFAULT_VIDEO_MODEL,
+    label: 'SD2.0',
+  })
+}
 export async function loadGenerationModels(
   force = false,
   { required = false }: { required?: boolean } = {},
 ): Promise<void> {
   // 展示可复用目录；费用预检和提交必须读取当前启用项，不能靠旧缓存放行。
+  const session = currentSession()
+  if (catalogSession !== session) {
+    catalogSession = session
+    session.addEventListener('abort', resetCatalog, { once: true })
+  }
   if (loaded && !force && !required) return
   try {
     const items = await apiRequest<
@@ -184,6 +203,7 @@ export async function loadGenerationModels(
         capabilities?: GenerationModelCapabilities
       }>
     >('/model-options')
+    session.throwIfAborted()
     const images = items
       .filter((x) => x.modality === 'image')
       .map((x) => ({
@@ -209,7 +229,7 @@ export async function loadGenerationModels(
     VIDEO_MODEL_OPTIONS.splice(0, VIDEO_MODEL_OPTIONS.length, ...videos)
     loaded = true
   } catch {
-    loaded = false
+    if (!session.aborted) loaded = false
     if (required) throw new Error('模型目录加载失败，请稍后重试；本次不会提交生成任务')
     /* 非提交展示保留已有选项，配置中心暂时不可用不影响编辑。 */
   }

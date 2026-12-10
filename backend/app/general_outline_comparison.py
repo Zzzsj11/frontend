@@ -4,9 +4,10 @@ import asyncio
 import time
 from typing import Any
 
+from app.storyboard_prompts.general_outline import generate_general_story_outline
+
 from .generation_preferences import text_selection
 from .llm_comparison import CHAT_TEST_MODEL_MAP, call_chat_model
-from .storyboard_prompt import generate_general_story_outline
 from .token_usage import normalize_usage
 
 

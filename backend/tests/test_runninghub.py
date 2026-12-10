@@ -7,7 +7,7 @@ import uuid
 import pytest
 from sqlalchemy import select
 
-from app import admin as admin_module
+from app.admin_routes import runninghub_lab
 from app.config import settings
 from app.database import session_factory
 from app.models import ProjectModel, ProjectTaskModel, ShotAssetModel, StoryboardLineModel, UserModel
@@ -191,7 +191,7 @@ def test_runninghub_first_last_frame_node_info_list():
 
 def test_runninghub_endpoints_require_api_key(client, monkeypatch):
     # 未配置 RUNNINGHUB_API_KEY（强制覆盖，避免本地 .env 影响）→ status 显示未配置，其余端点 503
-    monkeypatch.setattr(admin_module, "settings", dataclasses.replace(settings, runninghub_api_key=""))
+    monkeypatch.setattr(runninghub_lab, "settings", dataclasses.replace(settings, runninghub_api_key=""))
     status = client.get("/api/admin/runninghub/status").json()
     assert status["configured"] is False
     assert status["workflowId"] == settings.runninghub_workflow_id
@@ -205,12 +205,12 @@ def test_runninghub_endpoints_require_api_key(client, monkeypatch):
 
 
 def test_runninghub_task_submit_and_query(client, monkeypatch):
-    monkeypatch.setattr(admin_module, "settings", dataclasses.replace(settings, runninghub_api_key="synthetic-key"))
+    monkeypatch.setattr(runninghub_lab, "settings", dataclasses.replace(settings, runninghub_api_key="synthetic-key"))
 
     async def fake_query(task_id):
         return {"taskId": task_id, "status": "SUCCESS", "results": []}
 
-    monkeypatch.setattr(admin_module, "rh_query_task", fake_query)
+    monkeypatch.setattr(runninghub_lab, "rh_query_task", fake_query)
     assert client.post("/api/admin/runninghub/tasks", json={"prompt": "retired", "images": ["https://test.tos/a.png"]}).status_code == 410
     historical = client.post("/api/admin/runninghub/query", json={"taskId": "historical-task"})
     assert historical.status_code == 200
@@ -219,12 +219,12 @@ def test_runninghub_task_submit_and_query(client, monkeypatch):
 
 def test_runninghub_upstream_error_mapped_to_502(client, monkeypatch):
     configured = dataclasses.replace(settings, runninghub_api_key="rh-test-key")
-    monkeypatch.setattr(admin_module, "settings", configured)
+    monkeypatch.setattr(runninghub_lab, "settings", configured)
 
     async def fake_query(task_id: str):
         raise RunningHubError("RunningHub 返回 HTTP 429：too many requests")
 
-    monkeypatch.setattr(admin_module, "rh_query_task", fake_query)
+    monkeypatch.setattr(runninghub_lab, "rh_query_task", fake_query)
     response = client.post("/api/admin/runninghub/query", json={"taskId": "t-err"})
     assert response.status_code == 502
     assert "429" in response.json()["detail"]
@@ -237,7 +237,7 @@ def test_runninghub_admin_submits_first_last_mode(client, monkeypatch):
 
 def test_runninghub_seedance_comparison_source_and_submit(client, monkeypatch):
     configured = dataclasses.replace(settings, runninghub_api_key="rh-test-key")
-    monkeypatch.setattr(admin_module, "settings", configured)
+    monkeypatch.setattr(runninghub_lab, "settings", configured)
     suffix = uuid.uuid4().hex
     line_id = f"line-{suffix}"
 

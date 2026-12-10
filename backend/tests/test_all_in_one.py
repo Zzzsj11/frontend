@@ -5,11 +5,13 @@ import httpx
 import pytest
 
 from app import all_in_one as aio
+from app import config as app_config
 from app.all_in_one_catalog import rows
 from app.jobs import Job, jobs
 from app.llm_policy import completion_options
-from app.providers import ProviderSubmissionUncertainError
+from app.media_providers.errors import ProviderSubmissionUncertainError
 from app.schemas import ImageGenerationCreate, VideoGenerationCreate
+from app.storyboard_prompts import model_call as outline_model_call
 
 
 @pytest.fixture
@@ -183,18 +185,18 @@ async def test_direct_worker_keeps_agent_headers(configured, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_aio_text_5xx_has_no_blind_retry(monkeypatch):
-    from app import llm_comparison, storyboard_prompt
+    from app import llm_comparison
     from app.llm_policy import TemporaryLlmError
 
     class ServerError(Exception):
         status_code = 500
 
-    monkeypatch.setattr(storyboard_prompt, "settings", dataclasses.replace(storyboard_prompt.settings, llm_model="gpt-6-sol-all-in-one"))
+    monkeypatch.setattr(app_config, "settings", dataclasses.replace(app_config.settings, llm_model="gpt-6-sol-all-in-one"))
     call = AsyncMock(side_effect=ServerError("original job unknown"))
     monkeypatch.setattr(llm_comparison, "call_chat_model", call)
     records = []
     with pytest.raises(TemporaryLlmError):
-        await storyboard_prompt._call(None, [], 1400, operation="storyboard_line", usage_records=records)
+        await outline_model_call._call(None, [], 1400, operation="storyboard_line", usage_records=records)
     call.assert_awaited_once()
     assert len(records) == 1
 
@@ -286,7 +288,7 @@ async def test_poll_reports_archive_after_supplier_finished(configured, monkeypa
 
 @pytest.mark.asyncio
 async def test_seedance_uses_public_original_images_without_private_review(configured, monkeypatch):
-    from app.providers import ProviderError
+    from app.media_providers.errors import ProviderError
 
     original = httpx.AsyncClient
     payloads = []
@@ -392,7 +394,7 @@ async def test_video_lookup_distinguishes_missing_job_from_unverified_response(c
 
 @pytest.mark.asyncio
 async def test_platform_proven_preacceptance_503_is_safe_rejection(configured, client, monkeypatch):
-    from app.providers import ProviderRejectedError
+    from app.media_providers.errors import ProviderRejectedError
 
     original = httpx.AsyncClient
     response = httpx.Response(503, json={"detail": "all routes unavailable"}, headers={"X-Platform-Job-Created": "false", "X-Generation-Submitted": "false"})
@@ -473,7 +475,7 @@ async def test_video_submit_recovers_an_ambiguous_response_by_original_key(confi
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome,status", [("failed", 502), ("paused", 503)])
 async def test_video_creation_outcome_does_not_resubmit(configured, monkeypatch, outcome, status):
-    from app.providers import ProviderRejectedError
+    from app.media_providers.errors import ProviderRejectedError
 
     calls = []
 

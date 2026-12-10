@@ -24,6 +24,7 @@ type transferProgress struct {
 	zipBytes atomic.Int64
 }
 
+// estimatedLength 返回有效的已知长度，使用 -1 表示目前未知。
 func (s source) estimatedLength(limit int64) int64 {
 	if s.Bytes > 0 && s.Bytes <= limit {
 		return s.Bytes
@@ -31,6 +32,7 @@ func (s source) estimatedLength(limit int64) int64 {
 	return -1
 }
 
+// signal 向容量为一的通道发唤醒信号。已有信号时直接返回，读取与上传可以继续。
 func (p *transferProgress) signal() {
 	select {
 	case p.changed <- struct{}{}:
@@ -38,6 +40,7 @@ func (p *transferProgress) signal() {
 	}
 }
 
+// updateLength 用新长度修正预估总量，并记录原先未知的素材如今已经得到长度。
 func (p *transferProgress) updateLength(before, after int64) {
 	p.expected.Add(max(0, after) - max(0, before))
 	if before < 0 && after >= 0 {
@@ -45,6 +48,7 @@ func (p *transferProgress) updateLength(before, after int64) {
 	}
 }
 
+// report 合并高频传输事件并定期取原子计数快照。进度持久化失败会取消整包处理。
 func (p *transferProgress) report(ctx context.Context, cancel context.CancelCauseFunc, budget *downloadBudget, publish archiveProgress) {
 	for {
 		select {
@@ -78,6 +82,7 @@ func (p *transferProgress) report(ctx context.Context, cancel context.CancelCaus
 	}
 }
 
+// display 用读取和 OSS 已确认上传字节计算展示进度，最终合并前保留 95% 确认阶段。
 func (p archiveSnapshot) display(total int) (int, string) {
 	if p.archiveSize > 0 {
 		return 95, "正在确认素材包"

@@ -24,6 +24,8 @@ _business_cooldown_until = 0.0
 _local_business_request_times: deque[float] = deque()
 _local_business_rate_lock = asyncio.Lock()
 _lock = asyncio.Lock()
+_credits_lock = asyncio.Lock()
+_credits_cache: tuple[tuple[str, str], float, dict[str, Any]] | None = None
 logger = logging.getLogger(__name__)
 
 
@@ -294,15 +296,33 @@ async def query_provider_balances(*, force: bool = False, providers: set[str] | 
     return {"providers": {"yinghe": yinghe}, **yinghe}
 
 
-async def query_all_in_one_credits() -> dict[str, Any]:
-    """Read the quota of the same key used for all-in-one generation."""
-    if not settings.all_in_one_api_key:
+async def query_all_in_one_credits(*, force: bool = False) -> dict[str, Any]:
+    global _credits_cache
+    base_url, key = settings.all_in_one_base_url.rstrip("/"), settings.all_in_one_api_key
+    if not key:
         return {"available": False, "message": "未配置 all in one API Key"}
+    # Each environment has its own endpoint and platform key. Never reuse a previous key's balance.
+    identity = (base_url, hashlib.sha256(key.encode()).hexdigest())
+    async with _credits_lock:
+        now = time.monotonic()
+        if _credits_cache and _credits_cache[0] == identity:
+            _, cached_at, result = _credits_cache
+            ttl = getattr(settings, "business_balance_cache_seconds", 60) if result["available"] else 5
+            if force:
+                ttl = min(ttl, 5)
+            if now - cached_at < ttl:
+                return dict(result)
+        result = await _fetch_all_in_one_credits(base_url, key)
+        _credits_cache = (identity, time.monotonic(), result)
+        return dict(result)
+
+
+async def _fetch_all_in_one_credits(base_url: str, key: str) -> dict[str, Any]:
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.get(
-                settings.all_in_one_base_url.rstrip("/") + "/v1/account/credits",
-                headers={"Authorization": f"Bearer {settings.all_in_one_api_key}"},
+                base_url + "/v1/account/credits",
+                headers={"Authorization": f"Bearer {key}"},
             )
             response.raise_for_status()
             data = response.json()

@@ -401,6 +401,7 @@ export const storyboardActions = {
     if (!current) return
     current.shot.assets = fresh.shot.assets
     current.shot.assetCount = fresh.shot.assets.length
+    current.shot.availableVideoCount = fresh.shot.availableVideoCount
     if (fresh.shot.currentAssetId) {
       current.shot.currentAssetId = fresh.shot.currentAssetId
       const asset = fresh.shot.assets.find((a) => a.id === fresh.shot.currentAssetId)

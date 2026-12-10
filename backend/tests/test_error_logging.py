@@ -10,6 +10,12 @@ from types import SimpleNamespace
 import pytest
 from conftest import TEST_DB
 
+from app import config as app_config
+from app import generation_context
+from app.storyboard_prompts import ass_outline as outline_ass_outline
+from app.storyboard_prompts import contract as outline_contract
+from app.storyboard_prompts import line as outline_line
+
 
 def _error_log_row(error_code: str) -> dict:
     connection = sqlite3.connect(TEST_DB, timeout=10)
@@ -57,7 +63,6 @@ async def test_log_background_error_persists_row(client) -> None:
         status_code=502,
         error_type="LLMCallError",
         message="LLM 调用失败（test-op）：boom",
-        traceback_text="traceback text",
         project_id="proj-1",
         project_task_id="task-1",
     )
@@ -94,20 +99,18 @@ class _FailingOpenAI:
 
 
 def _patch_llm(monkeypatch, client_stub) -> None:
-    from app import storyboard_prompt
 
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_api_key="fake-key"))
-    monkeypatch.setattr(storyboard_prompt, "AsyncOpenAI", lambda **kwargs: client_stub)
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_api_key="fake-key"))
+    monkeypatch.setattr(generation_context, "AsyncOpenAI", lambda **kwargs: client_stub)
 
 
 async def test_storyboard_line_parse_failure_logged_then_repaired(client, monkeypatch) -> None:
     """初次返回不可解析内容：LLMParseError 入库，随后 repair 调用恢复正常返回。"""
-    from app import storyboard_prompt
 
     valid = json.dumps({"scenePrompt": "sunlit room", "shotPrompt": "slow push in", "digitalHumanIds": ["dh-a"]})
     _patch_llm(monkeypatch, _FakeOpenAI(["这段输出完全没有 JSON", valid]))
 
-    result = await storyboard_prompt.generate_storyboard_line(
+    result = await outline_line.generate_storyboard_line(
         source="ass",
         current={"lyrics": "第一句", "plannedDigitalHumanIds": ["dh-a"]},
         full_context={"allLyrics": ["第一句"]},
@@ -120,16 +123,17 @@ async def test_storyboard_line_parse_failure_logged_then_repaired(client, monkey
     row = _latest_error_log("LLMParseError")
     assert row["path"] == "/api/tasks/storyboard-lines/generate"
     assert "初次解析失败" in row["message"]
+    assert "这段输出完全没有 JSON" not in str(row)
+    assert json.loads(row["request_payload"])["responseChars"] == len("这段输出完全没有 JSON")
 
 
 async def test_storyboard_line_call_failure_logged(client, monkeypatch) -> None:
     """LLM 调用本身异常：LLMCallError 入库（/llm/{operation} 路径），并向上抛 StoryboardPromptError。"""
-    from app import storyboard_prompt
 
     _patch_llm(monkeypatch, _FailingOpenAI(RuntimeError("连接重置")))
 
-    with pytest.raises(storyboard_prompt.StoryboardPromptError, match="连接重置"):
-        await storyboard_prompt.generate_storyboard_line(
+    with pytest.raises(outline_contract.StoryboardPromptError, match="连接重置"):
+        await outline_line.generate_storyboard_line(
             source="ass",
             current={"lyrics": "第一句", "plannedDigitalHumanIds": []},
             full_context={"allLyrics": ["第一句"]},
@@ -139,12 +143,11 @@ async def test_storyboard_line_call_failure_logged(client, monkeypatch) -> None:
     row = _latest_error_log("LLMCallError")
     assert row["path"] == "/llm/storyboard_line"
     assert row["status_code"] == 502
-    assert "连接重置" in row["message"]
+    assert "LLM 调用失败" in row["message"] and "连接重置" not in row["message"]
 
 
 async def test_scene_plan_parse_failure_logged_then_retried(client) -> None:
     """场景规划首次输出不可解析：LLMParseError 入库（ass_scene_plan 路径），重试后正常返回。"""
-    from app import storyboard_prompt
 
     valid = json.dumps(
         {
@@ -170,7 +173,7 @@ async def test_scene_plan_parse_failure_logged_then_retried(client) -> None:
             ],
         }
     )
-    result = await storyboard_prompt._plan_ass_scenes(
+    result = await outline_ass_outline._plan_ass_scenes(
         _FakeOpenAI(["抱歉，我无法输出 JSON。", valid]),
         lyric_lines=[{"index": 0, "text": "第一句"}, {"index": 1, "text": "第二句"}],
         structural_notes=[],
@@ -189,7 +192,6 @@ async def test_scene_plan_parse_failure_logged_then_retried(client) -> None:
 
 async def test_scene_segment_parse_failure_logged_then_retried(client) -> None:
     """场景段逐镜规划首次输出不可解析：LLMParseError 入库（ass_scene_segment_{n} 路径），重试后正常返回。"""
-    from app import storyboard_prompt
 
     valid = json.dumps(
         {
@@ -209,7 +211,7 @@ async def test_scene_segment_parse_failure_logged_then_retried(client) -> None:
             ],
         }
     )
-    result = await storyboard_prompt._generate_scene_shots(
+    result = await outline_ass_outline._generate_scene_shots(
         _FakeOpenAI(["先导说明文字", valid]),
         scene={"locationName": "天台", "mood": "释然", "emotion": "平静", "visualTone": "暖调", "narrativePurpose": "收束"},
         scene_segments=[{"start": 0.0, "end": 4.0, "lyrics": "第一句", "segmentType": "lyric", "timelineLabel": "第一句"}],

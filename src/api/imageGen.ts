@@ -1,3 +1,4 @@
+import type { GenerationResults } from '../types/generationJobs'
 /** 图片生成由 Python 后端代理，第三方密钥不会再暴露到浏览器。 */
 
 import { apiRequest } from './client'
@@ -23,7 +24,7 @@ interface GenerationJob {
   progress: number
   /** 最终生效的提示词（portrait 模式由后端拼装返回） */
   prompt?: string
-  result?: { urls?: string[]; thumbnailUrls?: string[] }
+  result?: GenerationResults['image']
   error?: string | null
 }
 
@@ -80,7 +81,7 @@ export async function waitForImageAsset(
   return waitForRecoverableImage(
     taskId,
     (snapshot: GenerationJobSnapshot) => {
-      const result = snapshot.result as { urls?: string[]; thumbnailUrls?: string[] } | undefined
+      const result = snapshot.result as GenerationResults['image'] | undefined
       const url = result?.urls?.[0]
       if (!url) throw new Error('任务成功但未返回图片地址')
       return { url, thumbnailUrl: result?.thumbnailUrls?.[0] }

@@ -54,7 +54,9 @@ describe('ScriptEditor batch generation confirmation', () => {
 
   it('汇总待生成条数、秒数和费用，确认后才批量生成', async () => {
     const store = useProjectStore()
-    store.lines = [pendingLine('line-1'), pendingLine('line-2')]
+    const historical = pendingLine('historical')
+    historical.shot.availableVideoCount = 2
+    store.lines = [pendingLine('line-1'), pendingLine('line-2'), historical]
     const generate = vi.spyOn(store, 'generateAllShots').mockResolvedValue()
     mockBalanceApi({
       available: true,

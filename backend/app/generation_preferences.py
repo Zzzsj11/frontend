@@ -14,19 +14,22 @@ from . import all_in_one
 from .auth import CurrentUser
 from .config import settings
 from .database import database_session
+from .model_access import visible_models_query
 from .models import AiModelModel, UserModel
+from .public_model_catalog import public_channels
 
 router = APIRouter(prefix="/api")
 text_selection: ContextVar[dict | None] = ContextVar("text_selection", default=None)
 
 
 async def read_selection(db: AsyncSession, user_id: str, modality: str) -> dict:
-    owner = await db.get(UserModel, user_id)
-    return dict((owner.generation_preferences or {}).get(modality) or {}) if owner else {}
+    preferences = await db.scalar(select(UserModel.generation_preferences).where(UserModel.id == user_id))
+    return dict((preferences or {}).get(modality) or {})
 
 
-async def snapshot_text_selection(db: AsyncSession, user_id: str, kind: str) -> dict:
-    selection = await read_selection(db, user_id, "text")
+async def snapshot_text_selection(db: AsyncSession, user_id: str, kind: str, *, selection: dict | None = None) -> dict:
+    if selection is None:
+        selection = await read_selection(db, user_id, "text")
     if selection:
         model = await visible_model(db, selection["model"])
         if selection.get("channel"):
@@ -38,8 +41,13 @@ async def snapshot_text_selection(db: AsyncSession, user_id: str, kind: str) -> 
     return {"model": model, "channel": None}
 
 
-async def apply_media_preference(db: AsyncSession, user_id: str, modality: str, payload, *, catalogs: dict | None = None, preserve_selection: bool = False) -> None:
-    selection = None if preserve_selection else await read_selection(db, user_id, modality)
+async def apply_media_preference(
+    db: AsyncSession, user_id: str, modality: str, payload, *, catalogs: dict | None = None, preserve_selection: bool = False, selection: dict | None = None, models=None
+) -> None:
+    if preserve_selection:
+        selection = {}
+    elif selection is None:
+        selection = await read_selection(db, user_id, modality)
     if getattr(payload, "require_requested_route", False):
         if not payload.model or not payload.channel:
             raise HTTPException(422, "指定路由需要同时提供模型与渠道")
@@ -53,11 +61,11 @@ async def apply_media_preference(db: AsyncSession, user_id: str, modality: str, 
         if selected_model in {"seedream-5.0-flash-all-in-one", "seedream-5.0-pro-all-in-one"}:
             payload.resolution = "2K"
     if payload.channel:
-        model = await visible_model(db, payload.model)
+        model = await visible_model(db, payload.model, models=models)
         await validate_selected_channel(model, user_id, modality, payload, catalogs)
 
 
-async def apply_saved_shot_selection(db, user_id, payload, options, config, *, catalogs=None):
+async def apply_saved_shot_selection(db, user_id, payload, options, config, *, catalogs=None, models=None):
     stored_model = options.get("videoModel") or config.get("videoModel") or config.get("video_model")
     if not stored_model or payload.model != stored_model:
         raise HTTPException(409, "指定模型与原分镜保存的模型不符，请刷新后重试")
@@ -66,19 +74,20 @@ async def apply_saved_shot_selection(db, user_id, payload, options, config, *, c
     if (payload.channel is not None or payload.require_requested_route) and (not channel or channel != payload.channel):
         raise HTTPException(409, "指定渠道与原分镜保存的渠道不符，请刷新后重试")
     payload.channel = channel
-    model = await visible_model(db, stored_model)
+    model = await visible_model(db, stored_model, models=models)
     if channel:
         await validate_selected_channel(model, user_id, "video", payload, catalogs)
 
 
 async def validate_selected_channel(model, user_id, modality, payload, catalogs):
     upstream = model.provider_model_id
-    if catalogs is None or upstream not in catalogs:
+    key = (settings.all_in_one_base_url, user_id, upstream)
+    if catalogs is None or key not in catalogs:
         catalog = await fetch_channels(upstream, user_id)
         if catalogs is not None:
-            catalogs[upstream] = catalog
+            catalogs[key] = catalog
     else:
-        catalog = catalogs[upstream]
+        catalog = catalogs[key]
     channel = next((item for item in catalog["channels"] if item.get("channel") == payload.channel and item.get("available") is True), None)
     if channel is None:
         raise HTTPException(422, "所选渠道不可用，请重新选择")
@@ -110,15 +119,13 @@ class GenerationPreference(BaseModel):
     channel: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
-async def visible_model(db: AsyncSession, code: str) -> AiModelModel:
-    model = await db.scalar(
-        select(AiModelModel).where(
-            AiModelModel.code == code,
-            AiModelModel.deleted_at.is_(None),
-            AiModelModel.status == "active",
-            AiModelModel.user_visible.is_(True),
-        )
-    )
+async def visible_model(db: AsyncSession, code: str, *, models=None) -> AiModelModel:
+    if models is not None:
+        row = models.get(code)
+        if row and row[0].user_visible:
+            return row[0]
+        raise HTTPException(422, "模型不可用，请重新选择")
+    model = await db.scalar(visible_models_query(AiModelModel).where(AiModelModel.code == code))
     if model is None:
         raise HTTPException(422, "模型不可用，请重新选择")
     return model
@@ -145,13 +152,14 @@ async def fetch_channels(model: str, user_id: str) -> dict:
 @router.get("/model-options/{model}/channels")
 async def model_channels(model: str, user: CurrentUser, db: AsyncSession = Depends(database_session)):
     row = await visible_model(db, model)
-    return await fetch_channels(row.provider_model_id, user.id)
+    upstream_model = row.provider_model_id
+    await db.close()
+    return public_channels(await fetch_channels(upstream_model, user.id))
 
 
 @router.get("/generation-preferences")
 async def get_preferences(user: CurrentUser, db: AsyncSession = Depends(database_session)):
-    owner = await db.get(UserModel, user.id)
-    return owner.generation_preferences or {}
+    return (await db.scalar(select(UserModel.generation_preferences).where(UserModel.id == user.id))) or {}
 
 
 @router.put("/generation-preferences/{modality}")

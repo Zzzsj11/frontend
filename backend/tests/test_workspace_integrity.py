@@ -4,9 +4,10 @@ from uuid import uuid4
 
 from test_image_download import configure
 
-from app import creative, domain
+from app import creative
 from app.database import session_factory
 from app.models import GenerationJobModel
+from app.workspace import characters as workspace_characters
 
 
 def test_audio_edit_preserves_script_and_cast_change_updates_all_lines(client):
@@ -35,7 +36,7 @@ def test_audio_edit_preserves_script_and_cast_change_updates_all_lines(client):
 def test_recovered_portrait_has_one_record_and_style_merge_persists(client, monkeypatch):
     configure(monkeypatch)
     register = AsyncMock()
-    monkeypatch.setattr(domain, "_sync_human_asset_avatar", register)
+    monkeypatch.setattr(workspace_characters, "_sync_human_asset_avatar", register)
     user_id = client.get("/api/auth/me").json()["id"]
     url = f"https://preview-media.tos-cn-beijing.volces.com/users/{user_id}/portrait.jpg"
     job_id = f"image-{uuid4().hex}"

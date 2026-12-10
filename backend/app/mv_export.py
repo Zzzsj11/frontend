@@ -12,18 +12,19 @@ from pathlib import Path
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, update
 
 from .auth import CurrentUser
-from .database import session_factory
-from .domain import Db, _set_export_progress, export_progress_locks, material_export_public, owned_task
+from .database import database_session, session_factory
 from .error_logging import redact_error_text
 from .export_space import ExportSpace
 from .export_state import locked_export
 from .jobs import Job, jobs
+from .material_exports.progress import _set_export_progress, export_progress_locks, material_export_public
 from .models import MaterialExportModel, ProjectAudioAssetModel, ProjectTaskModel, ShotAssetModel, StoryboardLineModel, UserModel, utcnow
 from .mv_render import render, verify
+from .project_access import owned_task
 from .storage import download_public_url_to_path, get_storage, safe_key
 
 router = APIRouter(prefix="/api")
@@ -51,7 +52,9 @@ async def input_snapshot(db, task, user_id: str) -> dict:
     lines = list(
         (
             await db.scalars(
-                select(StoryboardLineModel).where(StoryboardLineModel.project_task_id == task.id, StoryboardLineModel.deleted_at.is_(None)).order_by(StoryboardLineModel.sort_order)
+                select(StoryboardLineModel)
+                .where(StoryboardLineModel.project_task_id == task.id, StoryboardLineModel.deleted_at.is_(None))
+                .order_by(StoryboardLineModel.sort_order, StoryboardLineModel.id)
             )
         ).all()
     )
@@ -88,7 +91,7 @@ async def input_snapshot(db, task, user_id: str) -> dict:
 
 
 @router.post("/tasks/{task_id}/video-exports", status_code=202)
-async def create_video_export(task_id: str, user: CurrentUser, db=Db) -> dict:
+async def create_video_export(task_id: str, user: CurrentUser, db=Depends(database_session)) -> dict:
     task = await owned_task(db, user.id, task_id)
     # 同用户受理串行化：并发双击不会重复入队，也不会突破用户队列上限。
     await db.execute(select(UserModel.id).where(UserModel.id == user.id).with_for_update())

@@ -51,13 +51,15 @@ PLAYWRIGHT_BASE_URL=http://127.0.0.1:5173 make smoke-real
 
 ## 耗时与针对性验证
 
-测试数量与耗时以本次输出为准。`make preflight-lite` 直接使用本机 Python/Node：lint、Alembic 单 head 检查、临时 SQLite/fakeredis 单测及前端构建。它不创建 Docker 资源，也不对既有数据库执行迁移。
+测试数量与耗时以本次输出为准。`make preflight-lite` 直接使用本机 Python、Node 和 Go：lint、Alembic 单 head 检查、临时 SQLite/fakeredis 单测及前端构建。它不创建 Docker 资源，也不对既有数据库执行迁移。
 
 `make preflight` 在上述结果之外运行 `make test-middleware`：创建本次独有的临时 PostgreSQL/Redis，执行从空库到 head 的全部迁移，再验证真实数据库的并发领取、失租恢复、软删除排除，以及 Redis 原子执行名额。供应商请求被网络限制阻止，模型调用为零。结束、失败或中断都删除本次容器、网络和测试数据；不接入本地已有业务库。
 
+Go 素材导出 Worker 的无数据库单测使用 Go 1.24+ 执行 `make test-export-worker`，本机轻量预检和 CI 的完整预检都会运行。完整预检使用相同 Go 工具链；`make test-middleware` 在刚迁移的独占数据库内建立合成工单，以同一项目核对 Python 与 Go 的选中视频、镜序、ZIP 成员名、提示词 Markdown 及取消/完成终态，再验证 Go 领取、续租、失租接管与跨项目调度。供应商与 OSS 传输均使用测试替身。
+
 `make migration-check` 单独验证临时 PostgreSQL 的完整迁移。Dockerfile、系统依赖或容器行为变化时追加 `make docker-build`，使用唯一临时镜像标签并在结束后删除；日常全量检查不再重复构建应用镜像。实际服务器发布仍需构建和验证不可变版本镜像。
 
-本地预检并行运行前端和后端两个检查序列，各序列的检查顺序固定。同一工作区的两次预检会排队，避免同时写入覆盖率和构建产物。首次预检执行全部所选阶段，再次运行会逐阶段核对工作区（含未提交修改、新文件和删除）、锁文件、已安装的 Python/Node 依赖、工具链、环境变量以及本机测试配置。指纹一致并且对应输出完整时，复用上轮通过的阶段。删除或改写 `dist/` 或 `backend/.coverage` 会触发对应阶段重跑。仓库内容在验证期间发生变化会使整次预检失败。全量预检每次都用新的临时 PostgreSQL/Redis 运行中间件验收。
+本地预检并行运行前端、后端与 Go 导出 Worker 三个检查序列，各序列的检查顺序固定。同一工作区的两次预检会排队，避免同时写入覆盖率和构建产物。首次预检执行全部所选阶段，再次运行会逐阶段核对工作区（含未提交修改、新文件和删除）、锁文件、已安装的 Python/Node 依赖、工具链、环境变量以及本机测试配置。指纹一致并且对应输出完整时，复用上轮通过的阶段。删除或改写 `dist/` 或 `backend/.coverage` 会触发对应阶段重跑。仓库内容在验证期间发生变化会使整次预检失败。全量预检每次都用新的临时 PostgreSQL/Redis 运行中间件验收。
 
 `.codex-build/preflight/passed.json` 记录本轮完成的模式、输入指纹、阶段耗时和复用情况，失败时清除整轮通过记录。需要从头验证时运行 `PREFLIGHT_FRESH=1 make preflight`。这些记录仅供同一开发工作区复用，远程环境、权限和对应 Playwright 验收仍按发布流程单独执行。
 
@@ -149,13 +151,14 @@ export REAL_E2E_PROJECT_SUFFIX="$(date +%Y%m%d-%H%M%S)"
 npm run test:e2e:real             # 完整模式，上限 90 分钟
 npm run test:e2e:smoke-real       # 最小真实模式：通用文本 + 1 图 + 1 个 5 秒视频 + 导出
 npm run test:e2e:real:general     # 仅通用分镜（ASS 已成功时）
-npm run test:e2e:real:export      # 复用已有通用视频，仅验播放器与导出（不调模型）
+REMOTE_API_BASE_URL=https://mv-test.epaipix.com npm run test:e2e:real:export  # 零模型导出与下载验收
 ```
 
 - 输入夹具 `test-artifacts/full-journey/inputs/10012204-full-e2e.ass`；首次基准截图在 `test-artifacts/full-journey/screenshots/`（入库保留，复跑不得覆盖）；后续产物进 `runs/<run-id>/`。分阶段恢复必须复用同一 run-id。
 - 环境必须具备：PostgreSQL/Redis、同环境模型平台、OSS 凭据、32 个系统人物与歌曲情感配置。视频基准选 5 秒控制成本。
 - 成功后数据库核验：2 项目 2 任务；ASS/通用各 2 条 `storyboard_lines` 为 succeeded；4 个 scene_assets + 4 个 shot_assets；generation_jobs 全成功；有成本调用均有 `token_usage_records`；2 条 material_exports 为 ready；新媒体 URL 为同环境 OSS HTTPS 且返回 200；`api_error_logs` 无非预期 4xx/5xx（冷启动 `/api/auth/refresh` 401 属已知预期）。
-- 恢复已有 ASS 子项目时，设置 `REAL_E2E_RESUME_ASS_PROJECT` 和 `REAL_E2E_RESUME_ASS_TASK_TITLE` 后运行 `npm run test:e2e:real:ass`。恢复通用项目时设置 `REAL_E2E_RESUME_GENERAL_PROJECT` 为项目名，可用于 `test:e2e:real:general` 或 `test:e2e:real:export`。前者仍可触发真实生成；后者选择指定项目的第一个子项目，需事先已有视频。
+- 恢复已有 ASS 子项目时，设置 `REAL_E2E_RESUME_ASS_PROJECT` 和 `REAL_E2E_RESUME_ASS_TASK_TITLE` 后运行 `npm run test:e2e:real:ass`。恢复通用项目时设置 `REAL_E2E_RESUME_GENERAL_PROJECT` 为项目名，可用于 `test:e2e:real:general` 或 `test:e2e:real:export`。通用生成阶段仍会调用模型。导出验收会先检查指定项目归属、每一行提示词的完成状态和已有视频。
+- 独立运行导出验收时，默认建立四个子项目，用 FFmpeg 制作短视频并写入同环境 OSS。浏览器只允许登录刷新、结果已读回执和该项目的导出操作，未预期的写请求将被阻止并使验收失败。脚本检查播放器、单子项目导出、导出全部、下载全部和嵌套 ZIP，再按批次和项目核实非导出工单、模型调用日志和用量记录均为零。临时项目由脚本软删除，指定复用的项目保留。远程执行使用对应环境的 SSH 和 MV 验收账号；本地执行使用开发后端的本机 DATABASE_URL，复用项目时无需制作新素材。
 - 失败处理：先看 Playwright 截图/trace，再查后端日志、generation_jobs、api_error_logs 区分交互失败与供应商失败；已有成果优先用恢复阶段重跑，避免重复收费；不得把失败任务改成功。
 - 用例迭代：优先角色/标签定位；新增关键节点同步加截图并更新数量断言；不降低超时掩盖供应商延迟；不删错误弹窗断言。
 

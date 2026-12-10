@@ -17,6 +17,7 @@ import (
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 )
 
+// 用本地 HTTP 服务验证上传行为，并重组分片检验最终 ZIP。
 func TestArchiveMultipart(t *testing.T) {
 	payload := bytes.Repeat([]byte("video"), (partSize+200)/5)
 	var mu sync.Mutex
@@ -118,6 +119,9 @@ func TestArchiveMultipart(t *testing.T) {
 	reader, err := zip.NewReader(bytes.NewReader(zipData), size)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(reader.File) != 2 || reader.File[0].Name != "videos/01.mp4" || reader.File[1].Name != "prompts.md" {
+		t.Fatalf("unexpected ZIP member order: %v", reader.File)
 	}
 	for name, want := range map[string][]byte{"videos/01.mp4": payload, "prompts.md": []byte(data.markdown)} {
 		file, err := reader.Open(name)

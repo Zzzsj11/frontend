@@ -21,7 +21,7 @@ export const workspaceActions = {
     try {
       const [projects, humans, styles] = await Promise.all([
         api.fetchSongProjects(),
-        api.fetchDigitalHumans(),
+        api.fetchDigitalHumans(true),
         api.fetchDigitalHumanStyles(),
       ])
       if (!current()) return
@@ -259,9 +259,8 @@ export const workspaceActions = {
   /** 拖拽排序：项目 */
   async reorderSongProjects(order: string[]) {
     const prev = [...this.songProjects]
-    this.songProjects = order
-      .map((id) => this.songProjects.find((s) => s.id === id)!)
-      .filter(Boolean)
+    const byId = new Map(prev.map((song) => [song.id, song]))
+    this.songProjects = order.flatMap((id) => byId.get(id) ?? [])
     try {
       await api.reorderProjects(order)
     } catch {
@@ -274,7 +273,8 @@ export const workspaceActions = {
     const song = this.songProjects.find((s) => s.id === songId)
     if (!song) return
     const prev = [...song.tasks]
-    song.tasks = order.map((id) => song.tasks.find((t) => t.id === id)!).filter(Boolean)
+    const byId = new Map(prev.map((task) => [task.id, task]))
+    song.tasks = order.flatMap((id) => byId.get(id) ?? [])
     try {
       await api.reorderProjectTasks(songId, order)
     } catch {

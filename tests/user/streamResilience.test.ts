@@ -40,3 +40,20 @@ it('导出流跳过空工单和畸形 JSON，保留后续终态', async () => {
   await streamMaterialExport('e1', received)
   expect(received).toHaveBeenCalledExactlyOnceWith({ id: 'e1', status: 'ready' })
 })
+
+it('跨数据块解码多字节字符、CRLF 分隔和多行 data', async () => {
+  const bytes = new TextEncoder().encode(
+    ': heartbeat\r\n\r\ndata: {"type":"export",\r\ndata: "export":{"id":"中文","status":"ready"}}\r\n\r\n',
+  )
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte))
+      controller.close()
+    },
+  })
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body))
+  const received = vi.fn()
+  await streamMaterialExport('e1', received)
+  expect(received).toHaveBeenCalledExactlyOnceWith({ id: '中文', status: 'ready' })
+  expect(body.locked).toBe(false)
+})

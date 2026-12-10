@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import shutil
+import socket
+import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 import pytest
 
 TEST_DB_DIR = Path(tempfile.mkdtemp(prefix="mv-agent-backend-test-"))
@@ -24,8 +28,84 @@ os.environ["GENERAL_OUTLINE_LLM_MODEL"] = ""
 os.environ["VIDEO_MODEL"] = "doubao-seedance-2.0-all-in-one"
 
 
+def _local_test_address(sock, address):
+    if sock.family == socket.AF_UNIX:
+        return address
+    if sock.family not in (socket.AF_INET, socket.AF_INET6):
+        raise AssertionError(f"External socket family disabled in unit tests: {sock.family}")
+    host, *rest = address
+    if host == "localhost":
+        host = "127.0.0.1" if sock.family == socket.AF_INET else "::1"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is None or not (ip.is_loopback or (getattr(ip, "ipv4_mapped", None) and ip.ipv4_mapped.is_loopback)):
+        raise AssertionError(f"External network disabled in unit tests: {host}")
+    return (str(ip), *rest)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def offline_network():
+    """Enforce the unit-test boundary below HTTP clients, provider SDKs and test transports."""
+    connect = socket.socket.connect
+    connect_ex = socket.socket.connect_ex
+    sendto = socket.socket.sendto
+    sendmsg = getattr(socket.socket, "sendmsg", None)
+
+    def local_connect(sock, address):
+        return connect(sock, _local_test_address(sock, address))
+
+    def local_connect_ex(sock, address):
+        return connect_ex(sock, _local_test_address(sock, address))
+
+    def local_sendto(sock, data, *args):
+        return sendto(sock, data, *args[:-1], _local_test_address(sock, args[-1]))
+
+    def local_sendmsg(sock, buffers, ancdata=(), flags=0, address=None):
+        if address is None:
+            return sendmsg(sock, buffers, ancdata, flags)
+        return sendmsg(sock, buffers, ancdata, flags, _local_test_address(sock, address))
+
+    send_http = httpx.HTTPTransport.handle_request
+    send_async_http = httpx.AsyncHTTPTransport.handle_async_request
+
+    def require_loopback_url(request):
+        host = request.url.host
+        if host == "localhost":
+            return
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is None or not (ip.is_loopback or (getattr(ip, "ipv4_mapped", None) and ip.ipv4_mapped.is_loopback)):
+            raise AssertionError(f"External HTTP disabled in unit tests: {host}")
+
+    def local_http(transport, request):
+        require_loopback_url(request)
+        return send_http(transport, request)
+
+    async def local_async_http(transport, request):
+        require_loopback_url(request)
+        return await send_async_http(transport, request)
+
+    with pytest.MonkeyPatch.context() as m:
+        for variable in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            m.delenv(variable, raising=False)
+        m.setenv("NO_PROXY", "*")
+        m.setenv("no_proxy", "*")
+        m.setattr(httpx.HTTPTransport, "handle_request", local_http)
+        m.setattr(httpx.AsyncHTTPTransport, "handle_async_request", local_async_http)
+        m.setattr(socket.socket, "connect", local_connect)
+        m.setattr(socket.socket, "connect_ex", local_connect_ex)
+        m.setattr(socket.socket, "sendto", local_sendto)
+        if sendmsg:
+            m.setattr(socket.socket, "sendmsg", local_sendmsg)
+        yield
+
+
 @pytest.fixture(scope="session")
-def client():
+def authenticated_session():
     import dataclasses
 
     from fastapi.testclient import TestClient
@@ -48,9 +128,9 @@ def client():
 
     # SQLite is an isolated test database; deployed databases remain Alembic-only.
     asyncio.run(create_test_schema())
-    from app import main
+    from app import main, model_access
 
-    main.settings = dataclasses.replace(main.settings, toapis_api_key="test-only-toapis-key")
+    model_access.settings = dataclasses.replace(model_access.settings, toapis_api_key="test-only-toapis-key")
     app = main.app
 
     # Unit tests explicitly claim synthetic jobs. A background scheduler would race
@@ -68,5 +148,33 @@ def client():
         )
         assert changed.status_code == 200
         test_client.headers["Authorization"] = f"Bearer {changed.json()['accessToken']}"
-        yield test_client
+        # Snapshot the seeded database before any test can enqueue work.
+        with sqlite3.connect(TEST_DB) as seeded, sqlite3.connect(TEST_DB_DIR / "seeded.sqlite3") as template:
+            seeded.backup(template)
+        yield test_client, test_client.headers["Authorization"]
     shutil.rmtree(TEST_DB_DIR, ignore_errors=True)
+
+
+@pytest.fixture(scope="session")
+def client(authenticated_session):
+    return authenticated_session[0]
+
+
+@pytest.fixture
+async def isolated_jobs_db(authenticated_session, tmp_path, monkeypatch):
+    """Run whole-queue recovery and saturation cases against their own seeded SQLite copy."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from app.database import session_factory
+
+    path = tmp_path / "isolated-jobs.sqlite3"
+    shutil.copyfile(TEST_DB_DIR / "seeded.sqlite3", path)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    with monkeypatch.context() as patcher:
+        client, original_authorization = authenticated_session
+        patcher.setitem(client.headers, "Authorization", original_authorization)
+        patcher.setitem(session_factory.kw, "bind", engine)
+        try:
+            yield path
+        finally:
+            await engine.dispose()

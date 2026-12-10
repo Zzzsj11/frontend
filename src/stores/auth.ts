@@ -114,11 +114,11 @@ export const useAuthStore = defineStore('auth', {
       balanceRequests.set(this, { userId, promise })
       return promise
     },
-    async loadAllInOneCredits() {
+    async loadAllInOneCredits(force = false) {
       const userId = this.user?.id
       if (!userId) return
       const credits = await apiRequest<AllInOneCredits>(
-        '/account/all-in-one-credits',
+        `/account/all-in-one-credits${force ? '?force=true' : ''}`,
         {},
         true,
         [404],

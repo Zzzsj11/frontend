@@ -3,8 +3,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app import storyboard_prompt
+from app import config as app_config
 from app.llm_policy import TemporaryLlmError, completion_options
+from app.storyboard_prompts import general_outline as outline_general_outline
+from app.storyboard_prompts import general_structure as outline_general_structure
+from app.storyboard_prompts import model_call
+from app.storyboard_prompts import model_call as outline_model_call
 
 
 def response(text):
@@ -18,9 +22,9 @@ def response(text):
 @pytest.mark.asyncio
 async def test_busy_response_retries_and_preserves_usage(monkeypatch):
     create = AsyncMock(side_effect=[response("We're temporarily unable to respond to this volume of requests. Please try again later."), response('{"shots":[]}')])
-    monkeypatch.setattr(storyboard_prompt, "retry_delay", AsyncMock())
+    monkeypatch.setattr(model_call, "retry_delay", AsyncMock())
     records = []
-    text = await storyboard_prompt._call(SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), [], 3400, usage_records=records, operation="test")
+    text = await outline_model_call._call(SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), [], 3400, usage_records=records, operation="test")
     assert text == '{"shots":[]}'
     assert [r["status"] for r in records] == ["error", "ok"]
     assert records[0]["usage"]["completion_tokens"] == 22
@@ -30,10 +34,10 @@ async def test_busy_response_retries_and_preserves_usage(monkeypatch):
 @pytest.mark.asyncio
 async def test_transport_retries_are_bounded(monkeypatch):
     create = AsyncMock(side_effect=TimeoutError("upstream request timeout"))
-    monkeypatch.setattr(storyboard_prompt, "retry_delay", AsyncMock())
+    monkeypatch.setattr(model_call, "retry_delay", AsyncMock())
     records = []
     with pytest.raises(TemporaryLlmError, match="已尝试"):
-        await storyboard_prompt._call(SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), [], 3400, usage_records=records, operation="test")
+        await outline_model_call._call(SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), [], 3400, usage_records=records, operation="test")
     assert create.await_count == len(records) == 3
 
 
@@ -46,13 +50,13 @@ def test_astra_completion_parameters():
 def test_overseas_storyboard_usage_records_provider(monkeypatch):
     from dataclasses import replace
 
-    from app import domain
+    from app.storyboards import accounting as storyboard_accounting
 
     recorded = []
-    monkeypatch.setattr(domain, "settings", replace(domain.settings, llm_channel="yseeai", llm_model="gpt-6.1-sol"))
-    monkeypatch.setattr(domain, "add_token_usage", lambda _db, **kwargs: recorded.append(("usage", kwargs)))
-    monkeypatch.setattr(domain, "add_llm_call_log", lambda _db, **kwargs: recorded.append(("log", kwargs)))
-    domain._persist_llm_calls(
+    monkeypatch.setattr(storyboard_accounting, "settings", replace(storyboard_accounting.settings, llm_channel="yseeai", llm_model="gpt-6.1-sol"))
+    monkeypatch.setattr(storyboard_accounting, "add_token_usage", lambda _db, **kwargs: recorded.append(("usage", kwargs)))
+    monkeypatch.setattr(storyboard_accounting, "add_llm_call_log", lambda _db, **kwargs: recorded.append(("log", kwargs)))
+    storyboard_accounting._persist_llm_calls(
         object(),
         [{"operation": "storyboard_line", "model": "gpt-6.1-sol", "usage": {"total_tokens": 12}}],
         default_operation="storyboard_line",
@@ -65,7 +69,7 @@ def test_overseas_storyboard_usage_records_provider(monkeypatch):
 
 def test_missing_wardrobe_does_not_report_wrong_shot_count():
     with pytest.raises(ValueError, match="缺少.*wardrobeGroups") as error:
-        storyboard_prompt._check_general_outline_v2({"shots": [{}] * 17}, expected_count=17, empty_count=4, character_count=13, role_ids=["person"])
+        outline_general_structure._check_general_outline_v2({"shots": [{}] * 17}, expected_count=17, empty_count=4, character_count=13, role_ids=["person"])
     assert "shots 必须" not in str(error.value)
 
 
@@ -73,30 +77,30 @@ def test_missing_wardrobe_does_not_report_wrong_shot_count():
 async def test_outline_model_override_is_recorded_and_scoped(monkeypatch):
     import dataclasses
 
-    monkeypatch.setattr(storyboard_prompt, "settings", dataclasses.replace(storyboard_prompt.settings, llm_model="gpt-5.5", general_outline_llm_model="gpt-6-astra"))
+    monkeypatch.setattr(app_config, "settings", dataclasses.replace(app_config.settings, llm_model="gpt-5.5", general_outline_llm_model="gpt-6-astra"))
     create = AsyncMock(return_value=response('{"shots":[]}'))
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     records = []
-    await storyboard_prompt._call(client, [], 3400, usage_records=records, operation="general_story_outline_v2")
+    await outline_model_call._call(client, [], 3400, usage_records=records, operation="general_story_outline_v2")
     assert create.call_args.kwargs["model"] == records[0]["model"] == "gpt-6-astra"
     assert "temperature" not in create.call_args.kwargs
-    await storyboard_prompt._call(client, [], 1400, usage_records=records, operation="storyboard_line")
+    await outline_model_call._call(client, [], 1400, usage_records=records, operation="storyboard_line")
     assert create.call_args.kwargs["model"] == records[1]["model"] == "gpt-5.5"
 
 
 @pytest.mark.asyncio
 async def test_structural_and_transport_retries_share_budget(monkeypatch):
     create = AsyncMock(side_effect=TimeoutError())
-    monkeypatch.setattr(storyboard_prompt, "retry_delay", AsyncMock())
+    monkeypatch.setattr(model_call, "retry_delay", AsyncMock())
     records = [{"operation": "general_story_outline_v2"}] * 4
     with pytest.raises(TemporaryLlmError):
-        await storyboard_prompt._call(
+        await outline_model_call._call(
             SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), [], 3400, usage_records=records, operation="general_story_outline_v2_retry"
         )
     assert create.await_count == 1
     assert len(records) == 5
     with pytest.raises(TemporaryLlmError, match="5 次"):
-        await storyboard_prompt._call(
+        await outline_model_call._call(
             SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), [], 3400, usage_records=records, operation="general_story_outline_v2_retry"
         )
     assert create.await_count == 1
@@ -107,7 +111,7 @@ async def test_outline_repairs_structure_with_precise_feedback(monkeypatch):
     import dataclasses
     import json
 
-    monkeypatch.setattr(storyboard_prompt, "settings", dataclasses.replace(storyboard_prompt.settings, llm_api_key="test"))
+    monkeypatch.setattr(app_config, "settings", dataclasses.replace(app_config.settings, llm_api_key="test"))
     shot = {"i": 0, "t": "e", "s": "海边", "b": "建立", "c": [], "a": "浪花起伏", "e": "平静", "m": "广角"}
     outputs = [{"wrong": []}, {"shots": []}, {"shots": [shot]}]
     calls = []
@@ -116,7 +120,7 @@ async def test_outline_repairs_structure_with_precise_feedback(monkeypatch):
         calls.append([dict(message) for message in messages])
         return json.dumps(outputs[len(calls) - 1])
 
-    result = await storyboard_prompt._generate_general_story_outline_v2(
+    result = await outline_general_outline._generate_general_story_outline_v2(
         config={"empty_shot_count": 1, "character_shot_count": 0}, selected_humans=[], on_progress=None, call_override=call
     )
     assert len(result["shots"]) == 1

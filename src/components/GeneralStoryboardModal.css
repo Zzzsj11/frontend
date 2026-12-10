@@ -1,0 +1,37 @@
+.modal-body {
+  padding: 18px 22px;
+  overflow-y: auto;
+}
+.form-section {
+  margin-bottom: 20px;
+}
+.form-section:last-child {
+  margin-bottom: 0;
+}
+.form-section h4 {
+  margin: 0 0 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--font-md);
+}
+.cancel-btn {
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-pill);
+  background: var(--palette-ffffff);
+  padding: 9px 20px;
+  cursor: pointer;
+}
+.error-tip {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-light);
+  color: var(--danger);
+}
+.loading-tip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 40px;
+  color: var(--text-secondary);
+}

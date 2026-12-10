@@ -1,0 +1,129 @@
+.modal-body {
+  padding: 16px 22px;
+  overflow-y: auto;
+}
+.field-label {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+.required {
+  color: var(--primary);
+}
+.optional {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+/* 歌曲编号：单行弱化展示 */
+.song-id-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.song-id-label {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+  white-space: nowrap;
+}
+.song-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: var(--font-sm);
+  outline: none;
+  transition: border-color 0.15s;
+}
+.song-input:focus {
+  border-color: var(--primary);
+}
+.song-input:disabled {
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  cursor: not-allowed;
+}
+.song-id-hint {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+  white-space: nowrap;
+}
+.generation-config {
+  margin-top: 16px;
+}
+.config-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.config-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+}
+.model-hint {
+  margin: 7px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+}
+@media (max-width: 760px) {
+  .config-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* ASS 文件与额外要求 */
+.upload-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+  gap: 18px;
+  margin-top: 16px;
+}
+@media (max-width: 640px) {
+  .upload-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.upload-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.extra-input {
+  flex: 1;
+  min-height: 170px;
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  font-family: inherit;
+  resize: none;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.extra-input:focus {
+  border-color: var(--primary);
+}
+
+/* 底部生成按钮 */
+.generate-btn {
+  width: 100%;
+  justify-content: center;
+  font-size: 15px;
+  padding: 11px 0;
+}
+.error-tip {
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-light);
+  color: var(--danger);
+  font-size: 13px;
+}

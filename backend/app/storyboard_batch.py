@@ -94,7 +94,7 @@ class StoryboardBatch:
             await db.scalars(
                 select(StoryboardLineModel)
                 .where(StoryboardLineModel.project_task_id == first.id, StoryboardLineModel.deleted_at.is_(None))
-                .order_by(StoryboardLineModel.sort_order)
+                .order_by(StoryboardLineModel.sort_order, StoryboardLineModel.id)
             )
         ).all()
         results[0].update(
@@ -174,7 +174,7 @@ async def dispatch_random_batch(job_ids, template):
 
 
 async def dispatch_inline_videos(job_ids):
-    from .worker import _runner
+    from .worker_runners import _runner
 
     remaining = iter(job_ids)
 

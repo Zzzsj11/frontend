@@ -1,0 +1,56 @@
+.monitor-toolbar,
+.section-head,
+.traffic-values,
+.range-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.monitor-toolbar h2,
+.section-head h3 {
+  margin: 0;
+}
+.metric-grid article,
+.monitor-card {
+  border: 1px solid var(--palette-e4e7ec);
+  border-radius: 9px;
+  background: var(--palette-ffffff);
+  padding: 16px;
+  box-shadow: 0 1px 2px var(--palette-rgba-16-24-40-0-03);
+}
+.metric-grid span,
+.section-head span {
+  color: var(--palette-667085);
+  font-size: 12px;
+}
+.table-scroll {
+  overflow: auto;
+  margin-top: 12px;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+th,
+td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--palette-eaecf0);
+  text-align: left;
+  white-space: nowrap;
+}
+th {
+  color: var(--palette-667085);
+  background: var(--palette-f9fafb);
+}
+.empty-state,
+.compact-empty,
+.stale-warning,
+.monitor-error {
+  padding: 16px;
+  border: 1px dashed var(--palette-d0d5dd);
+  border-radius: 8px;
+  color: var(--palette-667085);
+  background: var(--palette-ffffff);
+}

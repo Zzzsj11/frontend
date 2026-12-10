@@ -195,7 +195,7 @@ def test_runner_persists_complete_upload_and_sse(client, export_case, media, mon
 
 
 def test_stale_export_recovers_then_fails_cleanly(client, export_case):
-    from app.worker import _recover_stale
+    from app.worker_recovery import _recover_stale
 
     headers, task_id = export_case
     created = client.post(f"/api/tasks/{task_id}/video-exports", headers=headers).json()
@@ -298,7 +298,7 @@ def test_selected_history_is_persisted_and_used_by_export(client, export_case):
 
 
 def test_recovered_ready_export_keeps_delivered_archive(client, export_case):
-    from app.worker import _recover_stale
+    from app.worker_recovery import _recover_stale
 
     headers, task_id = export_case
     created = client.post(f"/api/tasks/{task_id}/video-exports", headers=headers).json()

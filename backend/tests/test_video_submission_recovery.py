@@ -9,16 +9,18 @@ from conftest import TEST_DB
 
 @pytest.fixture
 def video_submission(client, monkeypatch):
-    from app import main, usage_quota
+    from app import usage_quota
+    from app.api import images as images_api
+    from app.api import videos as videos_api
     from app.jobs import jobs
 
     dispatch = AsyncMock()
     quota = AsyncMock(return_value=1)
     balance = AsyncMock(return_value={})
     monkeypatch.setattr(jobs, "dispatch", dispatch)
-    monkeypatch.setattr(main, "consume_daily_quota", quota)  # image requests
+    monkeypatch.setattr(images_api, "consume_daily_quota", quota)  # image requests
     monkeypatch.setattr(usage_quota, "consume_daily_quota", quota)  # video admission
-    monkeypatch.setattr(main, "ensure_video_batch_balance", balance)
+    monkeypatch.setattr(videos_api, "ensure_video_batch_balance", balance)
     project = client.post("/api/projects", json={"name": "video-replay-test"}).json()
     task = client.post(
         f"/api/projects/{project['id']}/storyboards/general/random",
@@ -39,6 +41,57 @@ def video_submission(client, monkeypatch):
 def set_status(jid, status):
     with sqlite3.connect(TEST_DB) as db:
         db.execute("UPDATE generation_jobs SET status=? WHERE id=?", (status, jid))
+
+
+def test_batch_shares_model_and_identity_reads_and_replays_after_provider_disabled(client, video_submission):
+    from sqlalchemy import event
+    from test_multi_user import create_and_login_user
+
+    from app.database import engine
+
+    _, dispatch, quota, balance = video_submission
+    _, headers = create_and_login_user(client, "batch-model-projection")
+    model = "doubao-seedance-2.0-all-in-one"
+    items = [{"request_id": f"batch-fixture-{i}", "prompt": "树木", "duration": 5, "model": model, "image_urls": ["https://media.example.test/reference.png"]} for i in range(10)]
+    selected = []
+
+    def capture(_conn, _cur, sql, *_):
+        normalized = " ".join(sql.split())
+        if normalized.startswith("SELECT") and ("FROM ai_models JOIN ai_providers" in normalized or "FROM digital_humans" in normalized):
+            selected.append(normalized)
+
+    def submit():
+        return client.post("/api/generations/videos/batch", headers=headers, json={"items": items})
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        first = submit()
+        assert first.status_code == 202, first.text
+        assert len(selected) == 2 and "FROM ai_models JOIN ai_providers" in selected[0]
+        model_columns = selected[0].split(" FROM ", 1)[0]
+        for column in ("ai_models.code", "ai_models.modality", "ai_models.provider_model_id", "ai_models.capabilities", "ai_models.user_visible", "ai_providers.code"):
+            assert column in model_columns
+        for unused in (".base_url", ".name", ".is_default", ".sort_order", ".status", ".created_at", ".updated_at", ".deleted_at"):
+            assert unused not in model_columns
+        assert selected[1].startswith("SELECT digital_humans.avatar_url, digital_humans.avatar_thumbnail_url FROM digital_humans")
+        ids = [job["id"] for job in first.json()["jobs"]]
+        assert len(set(ids)) == 10
+        with sqlite3.connect(TEST_DB) as db:
+            provider, status = db.execute("SELECT p.id, p.status FROM ai_providers p JOIN ai_models m ON m.provider_id=p.id WHERE m.code=?", (model,)).fetchone()
+            db.execute("UPDATE ai_providers SET status='disabled' WHERE id=?", (provider,))
+        try:
+            selected.clear()
+            replay = submit()
+            assert replay.status_code == 202 and [job["id"] for job in replay.json()["jobs"]] == ids
+            assert selected == []
+            items[0]["request_id"] = "new-after-provider-disabled"
+            assert submit().status_code == 422
+            assert dispatch.await_count == 10 and quota.await_count == balance.await_count == 1
+        finally:
+            with sqlite3.connect(TEST_DB) as db:
+                db.execute("UPDATE ai_providers SET status=? WHERE id=?", (status, provider))
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
 
 
 def test_batch_replay_reuses_active_and_finished_job_without_dispatch_or_quota(client, video_submission):
@@ -105,10 +158,10 @@ def test_uncertain_legacy_timeout_is_not_treated_as_safe_to_resubmit(client, vid
 def test_sd20_identity_defaults_to_person_asset_mode_and_is_idempotent(client, video_submission, monkeypatch):
     import json
 
-    from app import main
+    from app.api import videos as videos_api
 
     body, dispatch, quota, _ = video_submission
-    monkeypatch.setattr(main, "_identity_reference_indices", AsyncMock(return_value={1}))
+    monkeypatch.setattr(videos_api, "_identity_reference_indices", AsyncMock(return_value={1}))
     body = {**body, "image_urls": ["https://example.com/identity.png"]}
     first = client.post("/api/generations/videos", json=body)
     assert first.status_code == 202, first.text
@@ -162,11 +215,11 @@ def test_release_rejects_accepted_and_running_jobs(client, video_submission):
 
 
 def test_scene_image_replay_compares_input_before_upload(client, video_submission, monkeypatch):
-    from app import main
+    from app.api import images as images_api
 
     body, dispatch, quota, _ = video_submission
     upload = AsyncMock(return_value="https://example.test/stored.png")
-    monkeypatch.setattr(main, "store_inline_reference", upload)
+    monkeypatch.setattr(images_api, "store_inline_reference", upload)
     image = {
         "purpose": "scene",
         "prompt": "cup",

@@ -44,7 +44,11 @@ def test_non_admin_cannot_access_admin_but_can_read_model_options(client):
     assert h3["name"] == "H3"
     assert h3["capabilities"]["executionConcurrency"] == 100
     assert h3["capabilities"]["referenceImage"] == {"min": 0, "max": 6}
-    assert h3["capabilities"]["providerResolutionMap"]["720p"] == "768P"
+    assert h3["capabilities"]["resolutionLabels"] == {"720p": "768P", "1080p": "2K"}
+    assert "providerResolutionMap" not in h3["capabilities"]
+    assert client.get("/api/admin/models", headers=headers).status_code == 403
+    admin_h3 = next(model for model in client.get("/api/admin/models").json() if model["code"] == h3["id"])
+    assert admin_h3["capabilities"]["providerResolutionMap"]["720p"] == "768P"
     assert videos["gemini-omni-1.1-flash-preview-all-in-one"]["capabilities"]["durationOptions"] == [10]
     client.delete(f"/api/admin/users/{created['id']}")
     # Restore the shared TestClient's refresh cookie for subsequent auth tests.
@@ -87,7 +91,7 @@ def test_admin_chat_comparison_lists_models_and_records_results(client, monkeypa
             },
         ]
 
-    monkeypatch.setattr("app.admin.compare_chat_models", fake_compare_chat_models)
+    monkeypatch.setattr("app.admin_routes.comparisons.compare_chat_models", fake_compare_chat_models)
     options = client.get("/api/admin/chat-comparison/models")
     assert options.status_code == 200
     assert {item["code"] for item in options.json()} >= {"gpt-5.5", "claude-opus-4-8"}
@@ -142,7 +146,7 @@ def test_admin_general_outline_comparison_uses_manual_config_without_persisting_
             }
         ]
 
-    monkeypatch.setattr("app.admin.compare_general_outlines", fake_compare_general_outlines)
+    monkeypatch.setattr("app.admin_routes.comparisons.compare_general_outlines", fake_compare_general_outlines)
     response = client.post(
         "/api/admin/chat-comparison/general-outline",
         json={

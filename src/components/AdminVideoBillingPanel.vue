@@ -10,6 +10,7 @@ import {
   type VideoBillingDetail,
 } from '../api/adminVideoBilling'
 import AdminVideoBillingDetailModal from './AdminVideoBillingDetailModal.vue'
+import VideoBillingSummary from './VideoBillingSummary.vue'
 import AdminPagination from './base/AdminPagination.vue'
 import { formatChinaDateTime } from '../utils/dateTime'
 import { formatElapsedSeconds } from '../utils/duration'
@@ -46,7 +47,6 @@ const offset = ref(0)
 const pageSize = 50
 const currentPage = computed(() => Math.floor(offset.value / pageSize) + 1)
 
-const money = (value: number) => `¥${value.toFixed(6)}`
 const compactNumber = (value: number, digits = 6) => Number(value.toFixed(digits)).toLocaleString()
 const usage = (value: number, unit: string) =>
   unit === 'Token' ? Math.round(value).toLocaleString() : compactNumber(value)
@@ -142,32 +142,7 @@ onMounted(load)
 
 <template>
   <section class="billing-panel">
-    <div class="summary">
-      <article>
-        <b>{{ money(data.summary.totalAmount) }}</b
-        ><span>统计费用</span>
-      </article>
-      <article>
-        <b>{{ data.summary.pricedRecords }}</b
-        ><span>已计费视频</span>
-      </article>
-      <article class="failed">
-        <b>{{ data.summary.failedRecords }}</b
-        ><span>最终失败任务</span>
-      </article>
-      <article class="failed">
-        <b>{{ money(data.summary.failedAmount) }}</b
-        ><span>失败任务费用</span>
-      </article>
-      <article>
-        <b>{{ data.summary.excludedRecords }}</b
-        ><span>RunningHub 暂不计费</span>
-      </article>
-      <article class="agent-test">
-        <b>{{ data.summary.agentTestRecords }}</b
-        ><span>Agent 开发测试</span>
-      </article>
-    </div>
+    <VideoBillingSummary :summary="data.summary" />
     <div class="toolbar">
       <BaseSelect v-model="status" aria-label="对账状态" @change="search">
         <option value="">全部状态</option>

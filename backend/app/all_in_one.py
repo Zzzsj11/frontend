@@ -186,7 +186,7 @@ async def lookup_original_video(idempotency_key: str, model: str, *, user_id: st
 
 
 async def query_task(kind: str, task_id: str, *, user_id: str | None = None) -> dict[str, Any]:
-    from .providers import _raise_for_status
+    from app.media_providers.errors import _raise_for_status
 
     url = settings.all_in_one_base_url.rstrip("/") + f"/v1/jobs/{task_id}"
     client = _poll_client.get()
@@ -200,7 +200,8 @@ async def query_task(kind: str, task_id: str, *, user_id: str | None = None) -> 
 
 
 async def store_result(job: Any, body: dict[str, Any]) -> dict[str, Any]:
-    from .providers import ProviderError
+    from app.media_providers.errors import ProviderError
+
     from .storage import import_remote_image
 
     data = normalized_task(body)
@@ -236,8 +237,9 @@ async def store_result(job: Any, body: dict[str, Any]) -> dict[str, Any]:
 
 
 async def generate(request: Any, job: Any) -> dict[str, Any]:
+    from app.media_providers.errors import ProviderError, ProviderRejectedError, ProviderSubmissionUncertainError, _raise_for_status
+
     from .jobs import jobs
-    from .providers import ProviderError, ProviderRejectedError, ProviderSubmissionUncertainError, _raise_for_status
 
     snapshot = job.request or {}
     model = snapshot.get("_providerModelId") or upstream_model(request.model)
@@ -360,8 +362,16 @@ async def _poll_until_complete(job: Any, scheduler: PlatformPolling | None) -> d
     import asyncio
     import time
 
+    from app.media_providers.errors import ProviderError
+    from app.media_providers.polling import (
+        IMAGE_POLL_TIMEOUT_SECONDS,
+        POLL_INTERVAL_SECONDS,
+        POLL_MAX_CONSECUTIVE_ERRORS,
+        _remaining_provider_timeout,
+        _remaining_video_job_timeout,
+    )
+
     from .jobs import jobs
-    from .providers import IMAGE_POLL_TIMEOUT_SECONDS, POLL_INTERVAL_SECONDS, POLL_MAX_CONSECUTIVE_ERRORS, ProviderError, _remaining_provider_timeout, _remaining_video_job_timeout
 
     remaining = _remaining_provider_timeout(job, IMAGE_POLL_TIMEOUT_SECONDS) if job.kind == "image" else _remaining_video_job_timeout(job)
     deadline = time.monotonic() + remaining

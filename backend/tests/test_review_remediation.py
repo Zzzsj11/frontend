@@ -2,11 +2,15 @@
 
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from test_image_download import configure
 from test_multi_user import create_and_login_user
 
-from app import domain, image_download
+from app import image_download
+from app.media_providers import errors as media_errors
+from app.media_providers import polling as media_polling
+from app.workspace import characters as workspace_characters
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +27,7 @@ def test_private_character_cannot_reference_another_users_images_or_style(client
     configure(monkeypatch)
     owner, headers = create_and_login_user(client, "review-avatar-owner")
     other, other_headers = create_and_login_user(client, "review-avatar-other")
-    monkeypatch.setattr(domain, "_sync_human_asset_avatar", AsyncMock())
+    monkeypatch.setattr(workspace_characters, "_sync_human_asset_avatar", AsyncMock())
     base = "https://preview-media.tos-cn-beijing.volces.com"
     own = f"{base}/users/{owner}/face.png"
     foreign = f"{base}/users/{other}/face.png"
@@ -101,9 +105,9 @@ async def test_public_download_connects_to_validated_ip_and_preserves_tls_identi
 
 
 def test_login_fails_closed_when_rate_limit_storage_is_unavailable(client, monkeypatch):
-    from app import main
+    from app.api import accounts as accounts_api
 
-    monkeypatch.setattr(main, "reserve_login_attempt", AsyncMock(side_effect=ConnectionError("redis unavailable")))
+    monkeypatch.setattr(accounts_api, "reserve_login_attempt", AsyncMock(side_effect=ConnectionError("redis unavailable")))
     response = client.post("/api/auth/login", json={"username": "admin", "password": "secure-admin-123"})
     assert response.status_code == 503
     assert response.headers["retry-after"] == "5"
@@ -114,7 +118,7 @@ async def test_reclaimed_worker_cannot_renew_or_write_provider_task_or_assets(cl
     import sqlite3
 
     from conftest import TEST_DB
-    from test_generation_jobs import _insert_job
+    from job_fixtures import _insert_job
 
     from app.jobs import Job, JobExpiredError, jobs
 
@@ -212,14 +216,14 @@ def test_batch_video_failure_rolls_back_all_jobs_and_quota(client, monkeypatch, 
 
     from conftest import TEST_DB
 
-    from app import main
+    from app.api import videos as videos_api
     from app.jobs import jobs
 
     owner, headers = create_and_login_user(client, f"review-batch-{limit}")
     assert client.patch(f"/api/admin/users/{owner}", json={"daily_video_limit": limit}).status_code == 200
     dispatch = AsyncMock()
     monkeypatch.setattr(jobs, "dispatch", dispatch)
-    monkeypatch.setattr(main, "ensure_video_batch_balance", AsyncMock(return_value={}))
+    monkeypatch.setattr(videos_api, "ensure_video_batch_balance", AsyncMock(return_value={}))
     second = {"prompt": "second", "duration": 5}
     if second_model:
         second["model"] = second_model
@@ -441,7 +445,6 @@ async def test_media_upload_probe_accepts_wav_but_cannot_follow_embedded_network
 async def test_shared_provider_scheduler_isolates_expired_job_and_restarts_after_client_failure(monkeypatch):
     import asyncio
 
-    from app import providers
     from app.jobs import Job, JobExpiredError, jobs
 
     async def update(job, _progress):
@@ -449,8 +452,8 @@ async def test_shared_provider_scheduler_isolates_expired_job_and_restarts_after
             raise JobExpiredError("expired job")
 
     monkeypatch.setattr(jobs, "update_progress", update)
-    monkeypatch.setattr(providers, "_query_task", AsyncMock(return_value={"status": "SUCCEEDED"}))
-    scheduler = providers.ProviderPollScheduler(tick_seconds=0.001)
+    monkeypatch.setattr(media_polling, "_query_task", AsyncMock(return_value={"status": "SUCCEEDED"}))
+    scheduler = media_polling.ProviderPollScheduler(tick_seconds=0.001)
     results = await asyncio.wait_for(
         asyncio.gather(
             scheduler.watch("https://test", {}, Job(id="expired", kind="video"), timeout_seconds=1),
@@ -463,7 +466,7 @@ async def test_shared_provider_scheduler_isolates_expired_job_and_restarts_after
     assert results[1]["status"] == "SUCCEEDED"
     if scheduler._runner:
         await scheduler._runner
-    client = providers.httpx.AsyncClient
+    client = httpx.AsyncClient
     attempts = 0
 
     def fail_once(*args, **kwargs):
@@ -473,8 +476,8 @@ async def test_shared_provider_scheduler_isolates_expired_job_and_restarts_after
             raise RuntimeError("client initialization failed")
         return client(*args, **kwargs)
 
-    monkeypatch.setattr(providers.httpx, "AsyncClient", fail_once)
-    with pytest.raises(providers.ProviderError, match="调度异常"):
+    monkeypatch.setattr(httpx, "AsyncClient", fail_once)
+    with pytest.raises(media_errors.ProviderError, match="调度异常"):
         await asyncio.wait_for(scheduler.watch("https://test", {}, Job(id="broken-client", kind="video"), timeout_seconds=1), timeout=2)
     recovered = await asyncio.wait_for(scheduler.watch("https://test", {}, Job(id="recovered-client", kind="video"), timeout_seconds=1), timeout=2)
     assert recovered["status"] == "SUCCEEDED"
@@ -545,9 +548,9 @@ def test_incomplete_agent_generation_never_creates_or_dispatches_job(client, mon
     from conftest import TEST_DB
 
     dispatch = AsyncMock()
-    monkeypatch.setattr("app.main.jobs.dispatch", dispatch)
+    monkeypatch.setattr("app.jobs.jobs.dispatch", dispatch)
     provider = AsyncMock()
-    monkeypatch.setattr("app.main.generate_video", provider)
+    monkeypatch.setattr("app.api.videos.generate_video", provider)
     request = client.build_request("POST", "/api/generations/videos", json={"prompt": "归因验证", "duration": 5, "model": "doubao-seedance-2.0-all-in-one"})
     for key in missing:
         del request.headers[key]

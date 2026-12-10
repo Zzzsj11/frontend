@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from app import admin as admin_module
+from app.admin_routes import kling_lab
 from app.config import settings
 from app.kling import KlingError, build_task_payload
 
@@ -83,7 +83,7 @@ def test_kling_payload_validation():
 
 def test_kling_endpoints_require_api_key(client, monkeypatch):
     # 未配置 key（强制覆盖，避免共享 AIGC_TOKEN 影响）→ status 显示未配置，其余端点 503
-    monkeypatch.setattr(admin_module, "settings", dataclasses.replace(settings, kling_api_key=""))
+    monkeypatch.setattr(kling_lab, "settings", dataclasses.replace(settings, kling_api_key=""))
     status = client.get("/api/admin/kling/status").json()
     assert status["configured"] is False
     assert status["model"] == settings.kling_model
@@ -94,12 +94,12 @@ def test_kling_endpoints_require_api_key(client, monkeypatch):
 
 
 def test_kling_task_submit_and_query(client, monkeypatch):
-    monkeypatch.setattr(admin_module, "settings", dataclasses.replace(settings, kling_api_key="synthetic-key"))
+    monkeypatch.setattr(kling_lab, "settings", dataclasses.replace(settings, kling_api_key="synthetic-key"))
 
     async def fake_query(task_id):
         return {"task_id": task_id, "task_status": "succeed", "task_result": {"videos": []}}
 
-    monkeypatch.setattr(admin_module, "kling_query_task", fake_query)
+    monkeypatch.setattr(kling_lab, "kling_query_task", fake_query)
     assert client.post("/api/admin/kling/tasks", json={"prompt": "retired"}).status_code == 410
     historical = client.get("/api/admin/kling/tasks/historical-task")
     assert historical.status_code == 200
@@ -107,12 +107,12 @@ def test_kling_task_submit_and_query(client, monkeypatch):
 
 
 def test_kling_upstream_error_mapped_to_502(client, monkeypatch):
-    monkeypatch.setattr(admin_module, "settings", dataclasses.replace(settings, kling_api_key="sk-x"))
+    monkeypatch.setattr(kling_lab, "settings", dataclasses.replace(settings, kling_api_key="sk-x"))
 
     async def fake_query(task_id: str):
         raise KlingError("Kling 返回错误：余额不足")
 
-    monkeypatch.setattr(admin_module, "kling_query_task", fake_query)
+    monkeypatch.setattr(kling_lab, "kling_query_task", fake_query)
     response = client.get("/api/admin/kling/tasks/t-err")
     assert response.status_code == 502
     assert "余额不足" in response.json()["detail"]

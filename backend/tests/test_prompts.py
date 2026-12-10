@@ -1,7 +1,7 @@
 """提示词注册中心：模板渲染、多级兜底、seed 幂等、版本化管理 API 与调用留痕的契约测试。
 
 注意：本文件会发布/回滚 storyboard_line.system 的版本，结束后在 finally 中恢复 v1 发布态，
-避免污染共享测试库中后续测试（按文件名字典序本文件先于 test_storyboard_quality 执行）。
+避免污染共享测试库中后续测试。
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app import config as app_config
+from app import generation_context
 from app.prompts import DEFAULT_PROMPTS
 from app.prompts.registry import (
     PromptRenderError,
@@ -24,6 +26,7 @@ from app.prompts.registry import (
     render_template,
     template_variables,
 )
+from app.storyboard_prompts import line as outline_line
 
 # ── 纯单元：模板语法与渲染 ────────────────────────────────────────────────────
 
@@ -112,8 +115,8 @@ def test_seed_prompts_idempotent(client) -> None:
 
 def test_seed_does_not_upgrade_existing_portrait_content_or_metadata(client, monkeypatch) -> None:
     """默认值升级不是存量 DB 升级：seed 不改元数据，也不自动发布新文案。"""
-    from app import seed
     from app.database import session_factory
+    from app.seeding import content as seed
 
     key = "portrait.digital_human_ref"
     before = client.get(f"/api/admin/prompts/{key}").json()
@@ -250,13 +253,12 @@ class _FakeOpenAI:
 
 
 async def test_generation_records_prompt_key_and_version(client, monkeypatch) -> None:
-    from app import storyboard_prompt
 
     valid = json.dumps({"scenePrompt": "雨夜街道", "shotPrompt": "缓慢推近", "digitalHumanIds": []})
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_api_key="fake-key"))
-    monkeypatch.setattr(storyboard_prompt, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_api_key="fake-key"))
+    monkeypatch.setattr(generation_context, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
 
-    result = await storyboard_prompt.generate_storyboard_line(
+    result = await outline_line.generate_storyboard_line(
         source="ass",
         current={"lyrics": "第一句", "plannedDigitalHumanIds": []},
         full_context={"allLyrics": ["第一句"]},
@@ -268,13 +270,12 @@ async def test_generation_records_prompt_key_and_version(client, monkeypatch) ->
 
 
 async def test_general_character_prompt_keeps_the_model_output(client, monkeypatch) -> None:
-    from app import storyboard_prompt
 
     valid = json.dumps({"scenePrompt": "雨夜街道", "shotPrompt": "人物对望，镜头缓慢推近", "digitalHumanIds": []})
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_api_key="fake-key"))
-    monkeypatch.setattr(storyboard_prompt, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_api_key="fake-key"))
+    monkeypatch.setattr(generation_context, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
 
-    result = await storyboard_prompt.generate_storyboard_line(
+    result = await outline_line.generate_storyboard_line(
         source="general",
         current={
             "shotType": "character",
@@ -322,10 +323,10 @@ async def test_story_bible_policies_come_from_registry(client) -> None:
 
 @pytest.mark.parametrize("has_identity", [False, True], ids=["free-casting", "selected-identity"])
 async def test_general_prompt_keeps_headshot_identity_and_legacy_card_safety(client, monkeypatch, has_identity) -> None:
-    from app import storyboard_prompt
-    from app.domain import _compact_storyboard_line_context, task_json
     from app.models import ProjectTaskModel, StoryboardLineModel, utcnow
     from app.story_bible import build_general_story_bible
+    from app.storyboards.line_admission import _compact_storyboard_line_context
+    from app.workspace.project_records import task_json
 
     planned = ["child-identity"] if has_identity else []
     humans = [{"id": "child-identity", "name": "儿童", "description": "六岁儿童，圆脸短发"}] if has_identity else []
@@ -348,9 +349,9 @@ async def test_general_prompt_keeps_headshot_identity_and_legacy_card_safety(cli
     line = StoryboardLineModel(id="line", sort_order=0, shot_options=shot)
     policy = task_json(task)["storyboardConfig"]["storyBible"]["characterPolicy"]
     valid = json.dumps({"scenePrompt": "冬日公园", "shotPrompt": f"儿童穿{wardrobe}向前走", "digitalHumanIds": planned})
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_api_key="fake-key"))
-    monkeypatch.setattr(storyboard_prompt, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
-    result = await storyboard_prompt.generate_storyboard_line(
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_api_key="fake-key"))
+    monkeypatch.setattr(generation_context, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
+    result = await outline_line.generate_storyboard_line(
         source="general",
         current={
             "shotType": "character",
@@ -423,7 +424,7 @@ def _assert_single_headshot_prompt(prompt: str) -> None:
 )
 def test_portrait_prompt_preview_matches_generation_snapshot(client, monkeypatch, description, images) -> None:
     """覆盖无图 AI 创建/单图身份参考；拦截工单，不执行 runner 或访问图片 URL。"""
-    from app import main
+    from app import jobs as jobs_module
 
     captured = []
 
@@ -432,8 +433,8 @@ def test_portrait_prompt_preview_matches_generation_snapshot(client, monkeypatch
         captured.append(request)
         return SimpleNamespace(public=lambda: {"id": "job-headshot-test", "status": "queued"})
 
-    monkeypatch.setattr(main.jobs, "enqueue", enqueue_job)
-    monkeypatch.setattr(main.jobs, "dispatch", AsyncMock())
+    monkeypatch.setattr(jobs_module.jobs, "enqueue", enqueue_job)
+    monkeypatch.setattr(jobs_module.jobs, "dispatch", AsyncMock())
     portrait = {"description": f"  {description}  ", "style": "古风分类不得入画"}
     preview = client.post("/api/generations/images/portrait-prompt", json=portrait)
     assert preview.status_code == 200
@@ -461,12 +462,12 @@ def test_portrait_prompt_preview_matches_generation_snapshot(client, monkeypatch
 
 
 def test_portrait_prompt_empty_description_and_create_validation(client, monkeypatch) -> None:
-    from app import main
+    from app import jobs as jobs_module
 
     async def unexpected_job(*args, **kwargs):
         pytest.fail("预览与无效请求不得创建生成工单")
 
-    monkeypatch.setattr(main.jobs, "enqueue", unexpected_job)
+    monkeypatch.setattr(jobs_module.jobs, "enqueue", unexpected_job)
     empty = client.post("/api/generations/images/portrait-prompt", json={})
     category_only = client.post("/api/generations/images/portrait-prompt", json={"description": "  ", "style": "古风分类不得入画"})
     assert empty.status_code == category_only.status_code == 200
@@ -498,7 +499,7 @@ def test_portrait_admin_preview_uses_single_headshot_metadata(client) -> None:
 def test_portrait_publish_rejects_missing_headshot_safety_fragment(fragment) -> None:
     from fastapi import HTTPException
 
-    from app.admin import _validate_prompt_content
+    from app.admin_routes.prompt_templates import _validate_prompt_content
 
     spec = DEFAULT_PROMPTS[PORTRAIT_KEY]
     template = SimpleNamespace(required_fragments=spec["required_fragments"], variables=spec["variables"], format=spec["format"])
@@ -519,7 +520,7 @@ def test_portrait_publish_rejects_missing_headshot_safety_fragment(fragment) -> 
     ],
 )
 def test_portrait_default_model_is_persisted_without_overriding_explicit_models(client, monkeypatch, payload, expected_model) -> None:
-    from app import main
+    from app import jobs as jobs_module
 
     captured = []
 
@@ -527,8 +528,8 @@ def test_portrait_default_model_is_persisted_without_overriding_explicit_models(
         captured.append(request)
         return SimpleNamespace(public=lambda: {"id": "job-portrait-model-test", "status": "queued"})
 
-    monkeypatch.setattr(main.jobs, "enqueue", enqueue_job)
-    monkeypatch.setattr(main.jobs, "dispatch", AsyncMock())
+    monkeypatch.setattr(jobs_module.jobs, "enqueue", enqueue_job)
+    monkeypatch.setattr(jobs_module.jobs, "dispatch", AsyncMock())
     response = client.post("/api/generations/images", json=payload)
     assert response.status_code == 202
     assert captured[0]["model"] == expected_model
@@ -572,13 +573,12 @@ def test_non_admin_cannot_manage_prompts(client) -> None:
 
 @pytest.mark.parametrize("source,shot_type,ids", [("ass", "character", ["hero"]), ("general", "character", []), ("ass", "empty", []), ("general", "empty", [])])
 async def test_generated_shot_prompt_is_saved_without_rule_based_changes(client, monkeypatch, source, shot_type, ids):
-    from app import storyboard_prompt
 
     text = "仅此一人出镜，发型不变，无其他人物。" if shot_type == "character" else "无人出镜，日出山川。"
     valid = json.dumps({"scenePrompt": "日出山川", "shotPrompt": text, "digitalHumanIds": ids})
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_api_key="fake-key"))
-    monkeypatch.setattr(storyboard_prompt, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
-    result = await storyboard_prompt.generate_storyboard_line(
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_api_key="fake-key"))
+    monkeypatch.setattr(generation_context, "AsyncOpenAI", lambda **kwargs: _FakeOpenAI([valid]))
+    result = await outline_line.generate_storyboard_line(
         source=source,
         current={"shotType": shot_type, "plannedDigitalHumanIds": ids},
         full_context={},

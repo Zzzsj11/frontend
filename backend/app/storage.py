@@ -124,77 +124,12 @@ class TosStorage:
             return f"https://{settings.tos_public_domain}/{safe}"
         return f"https://{bucket}.{settings.tos_endpoint.strip('/')}/{safe}"
 
-    async def put_bytes(self, key: str, content: bytes, content_type: str | None = None) -> str:
-        import asyncio
-
-        bucket, object_key = self._bucket_for(key)
-        stream = io.BytesIO(content)
-
-        def upload() -> None:
-            try:
-                self.client.put_object(
-                    bucket,
-                    object_key,
-                    content_length=len(content),
-                    content_type=content_type or "application/octet-stream",
-                    content=stream,
-                )
-            except TypeError:
-                stream.seek(0)
-                self.client.put_object(bucket, object_key, len(content), content_type or "application/octet-stream", content=stream)
-
-        await asyncio.to_thread(upload)
-        return self._public_url(bucket, object_key)
-
-    async def put_file(
-        self,
-        key: str,
-        path: str | Path,
-        content_type: str | None = None,
-        progress_callback: Callable[[int, int], None] | None = None,
-        content_disposition: str | None = None,
-    ) -> str:
-        bucket, object_key = self._bucket_for(key)
-        file_path = str(path)
-
-        def upload() -> None:
-            # TOS SDK 的 data_transfer_listener 为 (consumed, total, rw_once, type) 同步回调，
-            # 统一包装成 (consumed, total) 供上层估算上传进度
-            listener = None
-            if progress_callback:
-                listener = lambda consumed, total, _rw, _type: progress_callback(consumed, total)  # noqa: E731
-            # 大文件使用 SDK 的分片并发上传；相比 put_object_from_file 单路上传，能更充分利用带宽。
-            self.client.upload_file(
-                bucket,
-                object_key,
-                file_path,
-                content_type=content_type or "application/octet-stream",
-                part_size=settings.export_upload_part_size_mb * 1024 * 1024,
-                task_num=settings.export_upload_concurrency,
-                enable_checkpoint=False,
-                data_transfer_listener=listener,
-                **({"content_disposition": content_disposition} if content_disposition else {}),
-            )
-
-        await asyncio.to_thread(upload)
-        return self._public_url(bucket, object_key)
-
 
 def get_storage() -> Storage:
-    if settings.storage_backend == "oss":
-        return OssStorage()
-    if settings.storage_backend != "tos":
-        raise RuntimeError("不支持的媒体存储类型")
-    required = (
-        settings.tos_endpoint,
-        settings.tos_region,
-        settings.tos_access_key,
-        settings.tos_secret_key,
-        settings.tos_reference_bucket or settings.tos_video_bucket,
-    )
-    if not all(required):
-        raise RuntimeError("TOS 配置不完整")
-    return TosStorage()
+    """All new objects belong in the configured environment's OSS bucket."""
+    if settings.storage_backend != "oss":
+        raise RuntimeError("新增媒体仅允许写入当前环境 OSS，请配置 STORAGE_BACKEND=oss")
+    return OssStorage()
 
 
 async def import_remote(

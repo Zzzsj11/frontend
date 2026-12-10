@@ -29,6 +29,7 @@ type storage struct {
 	host, internal, prefix string
 }
 
+// newStorage 为同环境 OSS 和外部媒体准备各自的连接逻辑，内网 OSS 使用配置的凭据签名。
 func newStorage(c config) (storage, error) {
 	suffix := ".oss-" + c.region
 	host := c.bucket + suffix + ".aliyuncs.com"
@@ -60,6 +61,7 @@ var reserved = []netip.Prefix{
 	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("2001::/32"),
 }
 
+// publicDial 解析历史媒体的目标地址并筛掉非公网地址，连接时使用已校验的 IP。
 func publicDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -96,6 +98,7 @@ func publicDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	return nil, errors.New("media host has no reachable public address")
 }
 
+// get 逐跳读取媒体重定向，每次重新执行 URL 和连接检查。
 func (s storage) get(ctx context.Context, raw string) (*http.Response, error) {
 	for range 4 {
 		response, err := s.getOnce(ctx, raw)
@@ -119,6 +122,7 @@ func (s storage) get(ctx context.Context, raw string) (*http.Response, error) {
 	return nil, errors.New("too many media redirects")
 }
 
+// getOnce 校验来源 URL。同桶对象必须位于当前环境前缀内，再切换到 OSS 内网地址。
 func (s storage) getOnce(ctx context.Context, raw string) (*http.Response, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || u.Hostname() == "" {
@@ -167,6 +171,7 @@ type multipart struct {
 const maxMultipartParts = 10000
 const minMultipartPart = 100 << 10
 
+// submit 把当前缓冲的字节交给异步上传，上传结束后归还缓冲。
 func (m *multipart) submit() error {
 	if len(m.pending) == 0 {
 		return nil
@@ -178,6 +183,7 @@ func (m *multipart) submit() error {
 	})
 }
 
+// submitReader 先固定分片编号，再启动上传协程。上传可乱序完成，最终按编号组装。
 func (m *multipart) submitReader(body io.Reader, size int64, release func()) error {
 	if len(m.parts) >= maxMultipartParts {
 		release()
@@ -189,6 +195,7 @@ func (m *multipart) submitReader(body io.Reader, size int64, release func()) err
 		release()
 		return context.Cause(m.ctx)
 	}
+	// 分片编号在启动协程前分配；协程只写回自己的上传结果。
 	number := len(m.parts) + 1
 	part := new(oss.UploadPart)
 	m.parts = append(m.parts, part)
@@ -208,6 +215,7 @@ func (m *multipart) submitReader(body io.Reader, size int64, release func()) err
 	return nil
 }
 
+// Write 实现 io.Writer，让 ZIP 写入端可以把数据作为字节流交给分片缓冲。
 func (m *multipart) Write(data []byte) (int, error) {
 	if m.total+int64(len(data)) > m.limit {
 		return 0, errors.New("archive exceeds size limit")
@@ -243,6 +251,7 @@ func (m *multipart) Write(data []byte) (int, error) {
 
 type sourceSize func(source, int64) error
 
+// safeMember 约束归档内路径，避免绝对路径和目录穿越。
 func safeMember(name string) bool {
 	return name != "" && name != "." && name != ".." && name == path.Clean(name) && !strings.HasPrefix(name, "/") &&
 		!strings.HasPrefix(name, "../") && !strings.ContainsAny(name, "\\:\x00")

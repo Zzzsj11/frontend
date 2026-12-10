@@ -8,10 +8,12 @@ import pytest
 from conftest import TEST_DB
 from test_video_submission_recovery import video_submission  # noqa: F401
 
+from app.media_providers import recovery as media_recovery
+
 
 @pytest.fixture
 def recovery(client, video_submission, monkeypatch):  # noqa: F811
-    from app import providers, video_metadata
+    from app import video_metadata
     from app import video_reconciliation as recovery
 
     body, dispatch, quota, balance = video_submission
@@ -28,8 +30,8 @@ def recovery(client, video_submission, monkeypatch):  # noqa: F811
             "duration": 5,
         }
     )
-    monkeypatch.setattr(providers, "query_provider_task", query)
-    monkeypatch.setattr(providers, "store_provider_result", store)
+    monkeypatch.setattr(media_recovery, "query_provider_task", query)
+    monkeypatch.setattr(media_recovery, "store_provider_result", store)
     monkeypatch.setattr(video_metadata, "probe_video_url", AsyncMock(return_value={}))
     yield recovery, jid, body, query, store
     assert dispatch.await_count == quota.await_count == 1
@@ -218,7 +220,7 @@ def test_legacy_accepted_failure_is_claimed_without_phase_or_matching_error(clie
     assert snapshot["retryAllowed"] is False
     retry = client.post("/api/generations/videos", json={**body, "request_id": "legacy-pending-new-id"})
     assert retry.status_code == 409 and jid in retry.text
-    monkeypatch.setattr("app.providers.query_provider_task", AsyncMock(return_value={"id": "original-id", "status": "FAILED", "requires_reconciliation": True}))
+    monkeypatch.setattr("app.media_providers.recovery.query_provider_task", AsyncMock(return_value={"id": "original-id", "status": "FAILED", "requires_reconciliation": True}))
     assert asyncio.run(module.reconcile_one(jid))["action"] == "waiting"
     assert client.post("/api/generations/status", json={"ids": [jid]}).json()[0]["retryAllowed"] is False
 

@@ -67,7 +67,7 @@ async def claim(job_id: str | None = None):
         model.phase = "auto_reconciling"
         await db.commit()
         job = jobs._from_model(model)
-    await cache_job(job.id, job.public())
+    await cache_job(job.id, job.cache_snapshot())
     return job
 
 
@@ -107,7 +107,7 @@ async def finish_unmatched(job):
         model.phase, model.error = "failed", "按原始幂等键核对满 24 小时，平台未找到原工单，可重新生成"
         model.worker_id = model.lease_expires_at = model.reconciliation_next_at = None
         await db.commit()
-        await cache_job(model.id, jobs._from_model(model).public())
+        await cache_job(model.id, jobs._from_model(model).cache_snapshot())
 
 
 async def adopt_platform_id(job, task_id):
@@ -119,8 +119,10 @@ async def adopt_platform_id(job, task_id):
 
 
 async def recover(job):
+    from app.media_providers.protocols import validate_media_job_source
+    from app.media_providers.recovery import query_provider_task, store_provider_result
+
     from .generation_context import run_with_context
-    from .providers import query_provider_task, store_provider_result, validate_media_job_source
     from .video_billing import apply_platform_video_bill, reconcile_video_job
 
     keeper = asyncio.create_task(heartbeat(job))
@@ -164,7 +166,7 @@ async def recover(job):
                 if billing_action == "pending":
                     await reconcile_video_job(db, model)
                 await db.commit()
-                await cache_job(model.id, jobs._from_model(model).public())
+                await cache_job(model.id, jobs._from_model(model).cache_snapshot())
             return {"action": "failed", "providerStatus": status}
         bill = data.get("billing") or (data.get("usage") or {}).get("platformBilling") or {}
         if bill.get("status") == "expired":
@@ -196,7 +198,7 @@ async def recover(job):
                     logger.warning("视频核对持续未完成，需要人工检查 job_id=%s attempts=%s", model.id, model.reconciliation_attempts)
                 model.error = detail
                 await db.commit()
-                await cache_job(model.id, jobs._from_model(model).public())
+                await cache_job(model.id, jobs._from_model(model).cache_snapshot())
 
 
 async def reconcile_one(job_id: str):

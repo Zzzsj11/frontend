@@ -26,6 +26,7 @@ type repository struct {
 var errLost = errors.New("export lease lost")
 var errCancelRequested = errors.New("export cancellation requested")
 
+// claim 在事务级锁内统计运行工单并领取排队工单。提交后由 running 记录占用全局槽位。
 func (r repository) claim(ctx context.Context, capacity, free int) ([]job, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -35,6 +36,7 @@ func (r repository) claim(ctx context.Context, capacity, free int) ([]job, error
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('mv:export:render',0))`); err != nil {
 		return nil, err
 	}
+	// 全局槽位由数据库里的 running 行表示，事务锁只保护领单过程。
 	var used int
 	if err = tx.QueryRow(ctx, `SELECT count(*) FROM generation_jobs WHERE kind='export' AND status='running' AND deleted_at IS NULL`).Scan(&used); err != nil {
 		return nil, err
@@ -70,6 +72,7 @@ func (r repository) claim(ctx context.Context, capacity, free int) ([]job, error
 	return batch, tx.Commit(ctx)
 }
 
+// recover 只扫描已过期的运行工单。按是否已有归档和尝试次数决定补齐成功、重新排队或标记失败。
 func (r repository) recover(ctx context.Context) error {
 	_, err := r.db.Exec(ctx, `
  WITH stale AS (
@@ -98,6 +101,7 @@ func (r repository) recover(ctx context.Context) error {
 	return err
 }
 
+// renew 只允许当前 owner 给尚未过期的租约续期。零行更新表示执行权已经丢失。
 func (r repository) renew(ctx context.Context, j job) error {
 	tag, err := r.db.Exec(ctx, `UPDATE generation_jobs SET heartbeat_at=now(),lease_expires_at=now()+make_interval(secs=>$3),updated_at=now()
  WHERE id=$1 AND worker_id=$2 AND status='running' AND deleted_at IS NULL AND lease_expires_at>now()`, j.ID, r.owner, r.leaseSeconds)
@@ -166,6 +170,7 @@ func (r repository) locked(ctx context.Context, j job, action func(pgx.Tx) error
 	return tx.Commit(ctx)
 }
 
+// progress 在当前租约保护下同步两张表。GREATEST 保持已保存的进度和计数单调增长。
 func (r repository) progress(ctx context.Context, j job, percent, count, total int, bytes, size int64, stage string) error {
 	return r.locked(ctx, j, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE material_exports SET status='running',progress=greatest(progress,$4),stage=$5,
@@ -188,6 +193,7 @@ func (r repository) progress(ctx context.Context, j job, percent, count, total i
 	})
 }
 
+// finish 在同一个事务内写入导出结果与工单终态，防止页面和队列看到相互矛盾的状态。
 func (r repository) finish(ctx context.Context, j job, archive string, size int64, failure string) error {
 	return r.locked(ctx, j, func(tx pgx.Tx) error {
 		if err := ensureNotCancelling(ctx, tx, j.ID); err != nil {
@@ -239,6 +245,7 @@ type manifest struct {
 	readySize int64
 }
 
+// manifest 用可重复读快照检查所有权和导出状态。子项目读当前分镜及人物，主项目汇总读已保存的成员清单。
 func (r repository) manifest(ctx context.Context, j job) (manifest, error) {
 	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {

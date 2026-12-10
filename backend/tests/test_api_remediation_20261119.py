@@ -18,7 +18,10 @@ from fastapi import HTTPException
 from PIL import Image
 from test_multi_user import create_and_login_user
 
-from app import ass_storyboard, chat, error_logging, export_space, main, redis_store, storage
+from app import ass_storyboard, chat, error_logging, export_space, redis_store, storage
+from app.api import images as images_api
+from app.api import media_admission as media_admission_api
+from app.api import videos as videos_api
 
 
 @pytest.fixture(autouse=True)
@@ -108,11 +111,11 @@ async def test_inline_image_archived_as_validated_user_object(monkeypatch):
     client = SimpleNamespace(put_bytes=AsyncMock(side_effect=["https://example.test/original", "https://example.test/thumb"]))
     monkeypatch.setattr(storage, "get_storage", lambda: client)
     reference = "data:image/png;base64," + base64.b64encode(raw).decode()
-    assert await main.store_inline_reference(reference, "owner") == "https://example.test/original"
+    assert await images_api.store_inline_reference(reference, "owner") == "https://example.test/original"
     assert client.put_bytes.await_args_list[0].args[0].startswith("users/owner/")
     assert client.put_bytes.await_count == 2
     with pytest.raises(HTTPException):
-        await main.store_inline_reference(reference.replace("image/png", "image/jpeg"), "owner")
+        await images_api.store_inline_reference(reference.replace("image/png", "image/jpeg"), "owner")
     assert client.put_bytes.await_count == 2
 
 
@@ -122,10 +125,10 @@ async def test_platform_references_authorize_system_or_owner_only(monkeypatch):
     db = AsyncMock()
     system = "https://asset.example.test/system/ref.png"
     db.execute.return_value = SimpleNamespace(all=lambda: [(system, None)])
-    await main.validate_platform_references(db, "owner", [system, "https://asset.example.test/users/owner/file", "https://external.example.test/ref"])
+    await media_admission_api.validate_platform_references(db, "owner", [system, "https://asset.example.test/users/owner/file", "https://external.example.test/ref"])
     for suffix in ["mp4", "png", "mp3"]:
         with pytest.raises(HTTPException):
-            await main.validate_platform_references(db, "owner", ["https://asset.example.test/users/other/file." + suffix])
+            await media_admission_api.validate_platform_references(db, "owner", ["https://asset.example.test/users/other/file." + suffix])
 
 
 def test_error_sampler_does_not_persist_full_upload(client):
@@ -144,7 +147,7 @@ def test_batch_fetches_one_catalog_for_same_channel(client, monkeypatch):
     catalog = AsyncMock(return_value={"channels": [{"channel": "test-channel", "available": True}]})
     monkeypatch.setattr(generation_preferences, "fetch_channels", catalog)
     monkeypatch.setattr(jobs, "dispatch", AsyncMock())
-    monkeypatch.setattr(main, "ensure_video_batch_balance", AsyncMock(return_value={}))
+    monkeypatch.setattr(videos_api, "ensure_video_batch_balance", AsyncMock(return_value={}))
     model = "doubao-seedance-2.0-all-in-one"
     body = {"model": model, "prompt": "offline", "channel": "test-channel", "duration": 5}
     items = [{**body, "request_id": name} for name in ["first", "second"]]

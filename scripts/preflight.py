@@ -19,6 +19,7 @@ CACHE = ROOT / ".codex-build" / "preflight"
 LANES = (
     ("lint-backend", "migration-head-check", "test-backend"),
     ("lint-frontend", "test-frontend", "build"),
+    ("test-export-worker",),
 )
 OUTPUTS = {"build": "dist", "test-backend": "backend/.coverage"}
 
@@ -79,7 +80,7 @@ def fingerprint():
         ROOT / "node_modules",
         ignore={".tmp", ".vite", ".vite-temp", ".cache", ".DS_Store"},
     )
-    for tool in ("make", "bash", "node", "npm", "ffmpeg", "ffprobe", "git"):
+    for tool in ("make", "bash", "node", "npm", "ffmpeg", "ffprobe", "git", "go"):
         if resolved := shutil.which(tool):
             add(digest, os.fsencode(resolved))
             hash_path(digest, Path(resolved))

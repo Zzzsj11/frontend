@@ -7,7 +7,7 @@ from test_mv_export import export_case as export_case
 from app.database import session_factory
 from app.jobs import jobs
 from app.models import GenerationJobModel, MaterialExportModel, utcnow
-from app.worker import _recover_stale
+from app.worker_recovery import _recover_stale
 
 
 @pytest.mark.parametrize("kind,endpoint", [("export", "material-exports"), ("mv_export", "video-exports")])

@@ -25,6 +25,8 @@ ASS 与定制通用分镜默认使用 `OUTLINE_PROTOCOL_VERSION=v2` 的紧凑大
 
 Chat对话、媒体生成、素材导出、ASS/通用大纲、逐镜提示词和ASS场景段重试支持两种执行模式：默认 `inline` 保持本地单进程行为；服务器设置 `JOB_EXECUTION_MODE=worker` 后，API只在同一事务中写领域状态和 `generation_jobs`，`worker-chat`、`worker-image`、`worker-media`（其他视频）、`worker-wan`、`worker-seedance`、`worker-export`（素材 ZIP）、`worker-render`（成片）与 `worker-storyboard` 使用 PostgreSQL `FOR UPDATE SKIP LOCKED` 领取。图片和视频使用独立执行池，避免长视频轮询占满图片槽；图片进程默认 32 并发。分镜工单的完整人物、上下文、大纲和重试快照保存在 `generation_jobs.request`，进度与心跳同时落PostgreSQL；Worker中断后最多自动重放3次。Redis承担低延迟 Worker 唤醒、Chat跨进程取消、热状态与事件，短暂不可用不会丢失数据库工单。PostgreSQL 环境按模型的 `executionPool/executionConcurrency` 在受理事务内获取模型池锁、统计运行工单并领取工单。Redis 断连或清空不改变已占用的容量。SQLite 验收模式保留 Redis 租约。新视频生成全部使用 all in one，按模型拆分执行池；旧供应商适配保留用于历史查询。人物图按原始 OSS 或历史 TOS 地址提供给平台。各 H3 通道共享参考素材约束，分别适配创建、查询、恢复和结果解析协议。提交视频时原样使用视频提示词，仅在其为空时使用场景提示词。顶部余额接口查询当前环境的平台积分；历史费用预检按原模型 `billing` 规则解释。模型选项的维护与验收见[模型偏好](GENERATION-PREFERENCES.md)。
 
+平台积分的普通用户视图只返回可用余额与更新时间；超级管理员视图另含月额度、已用、预占和掩码 Key。素材 ZIP 的视频版本由各子项目开始打包时确定，排队期间仍可改选。工单公开字段、紧凑查询和新旧列表契约见[API 优化实施记录](reports/2026-12-10-api-implementation.md)。
+
 余额展示查询使用 60 秒服务端缓存，前端仅在页面可见时每 5 分钟按需刷新；用户手动点击可请求实时刷新，但服务端会合并 5 秒内的并发强刷。生成确认弹窗读取短时缓存，真正提交时仅对任务涉及的渠道执行最终余额校验，因此降频不削弱任务提交卡口。
 
 ASS 与定制通用的逐镜提示词采用服务端批量受理：页面一次提交最多100条，Worker默认64并发执行，浏览器不再以4条长轮询限制吞吐。每条模型请求只携带当前场景、当前镜头、前后两镜、局部歌词和实际出演人物，不再重复发送全片镜头数组；模型等待期间释放数据库连接，只在读取和结果回填时开启短事务。通用分镜表单每组最多 100 镜、每次最多 100 组。批量创建按用户、项目、模式和 Idempotency-Key 去重，成功提交后由服务端继续处理。随机通用在创建事务内写入全部视频工单并一次占用当天视频额度。定制通用在同一事务预占每组大纲及逐镜提示词的文本额度，满批为 10,100 次，随后每账号最多同时受理 100 条逐镜提示词。额度不足时整批回滚。用户打开任一子项目可查看整批进度。
@@ -60,6 +62,19 @@ ASS 子项目关联歌曲音频后，可通过 `/api/tasks/{id}/video-exports` �
 2026-10-15 服务收口（历史选模策略已由 2026-10-29 的用户偏好替代）：生产只保留 All in one 模型调用。文本、大纲、逐镜提示词默认 Gemini 3.8 Flash，连续五次供应商失败后切换豆包 Seed 2.1 Pro，计数冷却两小时；图片默认 Nano Banana 2.1、备用 Seedream Pro，视频为平台 12 模型。提示词优化使用同一平台文本模型，视频本地提取首/中/尾三帧并转换音轨为 16kHz 单声道 PCM WAV，音视频参考最长 15 秒；不调用已退役的 MiniMax 专用优化接口。多参考优化主模型不可用时明确失败，不丢弃素材套用纯文本备用模型。
 
 旧渠道模型/供应商软删除；旧余额和旧模型实验接口返回 410；登录和恢复会话只刷新平台积分。人物创建和更新使用对象存储原图。英和资产注册与线上补扫调度已退役。旧请求/响应解析仅用于历史记录与隔离单元测试，不恢复旧服务。自 2026-11-23 起，新媒体及合并导出写入同环境 OSS，历史 TOS 地址继续可读。
+
+## 代码入口与职责
+
+| 入口 | 实现位置 |
+| --- | --- |
+| [FastAPI 应用](../backend/app/main.py) | 负责生命周期、中间件和路由注册。认证、上传/ASS 导入、图片/视频受理、工单查询和 Chat 路由在 `app/api/`。 |
+| [领域 API](../backend/app/domain.py) | 项目、子项目与人物在 `workspace/`，分镜受理、执行和恢复在 `storyboards/`，导出清单、进度与执行在 `material_exports/`。API 和 Worker 使用相同的执行入口。 |
+| [管理 API](../backend/app/admin.py) | 账号与角色、审计、内容、日志、账单和模型实验在 `admin_routes/`。每个处理函数执行原有权限检查。 |
+| [工单管理器](../backend/app/jobs.py) · [Worker](../backend/app/worker.py) | `job_runtime/` 处理状态映射、受理容量、供应商记录与交付落库。Worker 分开领取、失租恢复和执行分派。媒体资产、用量与成功终态在同一事务提交。 |
+| [媒体供应商](../backend/app/providers.py) · [分镜提示词](../backend/app/storyboard_prompt.py) | `media_providers/` 按协议实现生成、查询与结果恢复。`storyboard_prompts/` 分别维护 ASS、通用大纲、逐镜提示词、结构检查和调用留痕。 |
+| [模型注册](../backend/app/models.py) · [启动种子](../backend/app/seed.py) | `model_tables/` 共享 SQLAlchemy metadata，`seeding/` 中的领域种子共用启动事务。 |
+
+工作区首次加载项目目录时取得完整任务摘要。后续可见页每 30 秒通过 `GET /api/sidebar/video-progress` 分页校正其他任务的镜头数，当前任务由编辑器状态更新。管理台视图按权限装配栏目，列表、筛选、加载状态及错误由各栏目维护。
 
 ## SD2.0 人物资产模式
 
@@ -98,4 +113,4 @@ all in one 视频自动核对只查询原任务。有平台工单 ID 时按 ID �
 - `POST /api/generations/images` 返回 202 和 MV 工单。场景图提交会先检查同一用户与分镜最近的图片工单，排队、运行或待核查时按有效输入摘要复用同参工单，参数不同返回 409；复用判定在内联图上传前完成。
 - MV Worker 异步调用 all in one `POST /v1/images`，使用稳定的 `{MV 工单 ID}:image` 幂等键。受理后保存平台任务 ID 并查询原任务。提交结果不确定时可用原归属和幂等键查询平台 `GET /v1/jobs/lookup`。图片观察期限为 10 分钟，查询中断或超期时保留原工单供核查。
 - `POST /api/generations/{job_id}/check-image` 只接受当前用户的图片工单，其他工单返回 404。对失败且待核查的工单，找到原平台任务后将同一个 MV 工单重新排队，仅查询与归档，沿用原生成归因且不消耗新生成配额。未找到原任务时返回当前状态。
-- `POST /api/tasks/{task_id}/material-exports` 返回 202。下载就绪后，`GET /api/material-exports/{export_id}/download` 返回含签名地址的 `{"url":"..."}`。附件名按可见角色名、分镜分类、子项目标题、`素材.zip` 的顺序取首个可用值。新导出在受理时固定名称，历史导出缺少名称时下载时补算。未就绪返回 409，找不到当前用户的素材导出时返回 404。
+- `POST /api/tasks/{task_id}/material-exports` 返回 202。下载就绪后，`GET /api/material-exports/{export_id}/download` 返回含签名地址的 `{"url":"..."}`。附件名按可见角色名、分镜分类、子项目标题、`素材.zip` 的顺序取首个可用值。新导出在受理时固定名称，历史导出缺少名称时下载时补算。各子项目素材 ZIP 在 Worker 领取后开始打包时读取选中的视频版本，排队期间改选对本次导出有效。没有选中版本时取最新的可用视频。未就绪返回 409，找不到当前用户的素材导出时返回 404。

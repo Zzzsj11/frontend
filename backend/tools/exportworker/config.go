@@ -13,6 +13,7 @@ import (
 	"time"
 )
 
+// env 环境变量为空时采用默认值。
 func env(name, fallback string) string {
 	if value := os.Getenv(name); value != "" {
 		return value
@@ -20,6 +21,7 @@ func env(name, fallback string) string {
 	return fallback
 }
 
+// number 解析整型配置并校验边界，避免错误配置带入运行循环。
 func number(name string, fallback, low, high int) (int, error) {
 	value, err := strconv.Atoi(env(name, strconv.Itoa(fallback)))
 	if err != nil {
@@ -28,6 +30,7 @@ func number(name string, fallback, low, high int) (int, error) {
 	return min(high, max(low, value)), nil
 }
 
+// loadSecrets 将运行时密钥装入环境，供数据库连接和 OSS SDK 使用。
 func loadSecrets() error {
 	file, err := os.Open(env("RUNTIME_SECRETS_FILE", "/run/secrets/runtime_secrets"))
 	production := os.Getenv("APP_ENV") == "production"
@@ -60,6 +63,7 @@ func loadSecrets() error {
 	return lines.Err()
 }
 
+// databaseURL 把应用数据库配置转换为 Go PostgreSQL 驱动使用的 DSN。
 func databaseURL() string {
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		return strings.Replace(dsn, "postgresql+asyncpg://", "postgresql://", 1)
@@ -76,6 +80,7 @@ type config struct {
 	prefix, region, bucket string
 }
 
+// readConfig 集中确定执行槽位、租约、大小上限和存储环境约束。
 func readConfig() (config, error) {
 	stale, err := number("WORKER_STALE_SECONDS", 180, 60, 86400)
 	if err != nil {

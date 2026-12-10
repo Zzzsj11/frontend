@@ -8,10 +8,10 @@ import pytest
 from app import all_in_one
 from app.all_in_one_catalog import VIDEO_MODEL_CODES, video_rows
 from app.jobs import Job, jobs
-from app.main import validate_video_references
 from app.media_constraints import normalize_video_duration
 from app.schemas import VideoGenerationCreate
 from app.story_bible import exact_durations
+from app.video_requests import validate_video_references
 
 
 def test_catalog_is_complete_and_presentation_is_provider_free():

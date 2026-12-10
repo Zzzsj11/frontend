@@ -5,8 +5,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app import llm_comparison, storyboard_prompt
+from app import config as app_config
+from app import error_logging, llm_comparison
 from app.llm_policy import LlmContentPolicyError, check_provider_text
+from app.storyboard_prompts import contract as outline_contract
+from app.storyboard_prompts import line as outline_line
+from app.storyboard_prompts import model_call
 
 REFUSAL = (
     "The prompt could not be submitted. The prompt contains sensitive words that violate Google's "
@@ -22,14 +26,14 @@ def test_provider_content_refusal_is_distinct_from_structured_story_content():
 
 @pytest.mark.asyncio
 async def test_content_refusal_preserves_usage_without_repair_or_availability_failover(client, monkeypatch):
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_channel="all-in-one", llm_model="gemini-3.8-flash-all-in-one"))
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_channel="all-in-one", llm_model="gemini-3.8-flash-all-in-one"))
     call = AsyncMock(return_value=(REFUSAL, {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}, "synthetic-refusal"))
     monkeypatch.setattr(llm_comparison, "call_chat_model", call)
     failure = AsyncMock()
-    monkeypatch.setattr(storyboard_prompt, "record_failure", failure)
-    monkeypatch.setattr(storyboard_prompt, "log_background_error", AsyncMock())
-    with pytest.raises(storyboard_prompt.StoryboardPromptError, match="内容审核未通过") as error:
-        await storyboard_prompt.generate_storyboard_line(
+    monkeypatch.setattr(model_call, "record_failure", failure)
+    monkeypatch.setattr(error_logging, "log_background_error", AsyncMock())
+    with pytest.raises(outline_contract.StoryboardPromptError, match="内容审核未通过") as error:
+        await outline_line.generate_storyboard_line(
             source="ass",
             current={"shotType": "character", "plannedDigitalHumanIds": ["adult"], "outline": {"wardrobeByCharacter": {"adult": "黑色牛仔外套"}}},
             full_context={},

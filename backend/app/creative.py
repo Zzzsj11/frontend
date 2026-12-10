@@ -68,7 +68,7 @@ def task_json(item: PromptOptimizationTaskModel) -> dict[str, Any]:
 @router.get("/status")
 async def creative_status(user: CurrentUser):
     return {
-        "providers": provider_status(),
+        "providers": {name: {"configured": item["configured"], "model": item["model"]} for name, item in provider_status().items()},
         "mockVideoEnabled": settings.mock_video_enabled,
         "limits": {"images": 9, "videos": 3, "audios": 3, "videoSeconds": 15, "audioSeconds": 15},
         "ratios": list(RATIOS),
@@ -104,7 +104,7 @@ async def creative_upload(file: UploadFile, user: CurrentUser):
 
         if mime_type not in ALLOWED_UPLOAD_TYPES.get(suffix, set()):
             raise HTTPException(422, "文件格式与声明不符")
-        await validate_av_content(file.filename or "", mime_type, content)
+        await validate_av_content(file.filename or "", mime_type, content, max_seconds=15)
         url = await get_storage().put_bytes(key, content, mime_type)
         thumbnail_url = None
     return {"kind": kind, "url": url, "thumbnailUrl": thumbnail_url, "name": file.filename or "", "mimeType": mime_type, "size": len(content), "role": "reference"}

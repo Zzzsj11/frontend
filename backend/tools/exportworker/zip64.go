@@ -32,6 +32,7 @@ type zipEntry struct {
 	size, compressed, offset int64
 }
 
+// localHeader 编码成员头。成员大小已在读取时得到，可在正文之前写入。
 func (e zipEntry) localHeader() []byte {
 	b := make([]byte, 30, 30+len(e.name)+20)
 	binary.LittleEndian.PutUint32(b[0:], 0x04034b50)
@@ -47,6 +48,7 @@ func (e zipEntry) localHeader() []byte {
 	return e.appendExtra(append(b, e.name...), false)
 }
 
+// centralHeader 编码 ZIP 目录里的成员记录，包括成员头在包中的偏移。
 func (e zipEntry) centralHeader() []byte {
 	b := make([]byte, 46, 46+len(e.name)+28)
 	binary.LittleEndian.PutUint32(b[0:], 0x02014b50)
@@ -64,6 +66,7 @@ func (e zipEntry) centralHeader() []byte {
 	return e.appendExtra(append(b, e.name...), true)
 }
 
+// appendExtra 写入 ZIP64 扩展字段，用于表示较大的成员尺寸和偏移。
 func (e zipEntry) appendExtra(b []byte, central bool) []byte {
 	b = binary.LittleEndian.AppendUint16(b, 1)
 	length := uint16(16)
@@ -79,6 +82,7 @@ func (e zipEntry) appendExtra(b []byte, central bool) []byte {
 	return b
 }
 
+// zip64End 写入 ZIP64 目录结束信息、定位器和兼容的传统结束记录。
 func zip64End(entries, length, offset uint64) []byte {
 	b := make([]byte, 98)
 	binary.LittleEndian.PutUint32(b[0:], 0x06064b50)
@@ -108,6 +112,7 @@ type entryBody struct {
 	file     *os.File
 }
 
+// Write 暂存成员数据。超过内存预留时将已读数据移入临时文件，并继续写盘。
 func (b *entryBody) Write(data []byte) (int, error) {
 	if b.file == nil && int64(b.data.Len()+len(data)) <= b.reserved {
 		return b.data.Write(data)
@@ -126,6 +131,7 @@ func (b *entryBody) Write(data []byte) (int, error) {
 	return b.file.Write(data)
 }
 
+// releaseMemory 归还此成员的内存预算，同时放弃对内存缓冲的引用。
 func (b *entryBody) releaseMemory() {
 	if b.reserved > 0 {
 		b.memory.Release(b.reserved)
@@ -134,6 +140,7 @@ func (b *entryBody) releaseMemory() {
 	b.data = bytes.Buffer{}
 }
 
+// close 释放成员持有的预算和临时文件。
 func (b *entryBody) close() {
 	b.releaseMemory()
 	if b.file != nil {
@@ -142,6 +149,7 @@ func (b *entryBody) close() {
 	}
 }
 
+// rewind 返回当前正文长度。磁盘正文同时回到开头，以便接下来的上传读取。
 func (b *entryBody) rewind() (int64, error) {
 	if b.file == nil {
 		return int64(b.data.Len()), nil
@@ -160,6 +168,7 @@ type downloadBudget struct {
 	progress *transferProgress
 }
 
+// Write 累计读取字节、检查全包预算，并唤醒进度报告协程。
 func (b *downloadBudget) Write(p []byte) (int, error) {
 	if b.received.Add(int64(len(p))) > b.limit {
 		return 0, errors.New("media exceeds archive size limit")
@@ -176,6 +185,7 @@ type preparedEntry struct {
 	err  error
 }
 
+// prepareEntry 在同一次读取中完成暂存、长度检查和 CRC32 计算。返回正文及写 ZIP 头所需元数据。
 func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir string, memory *semaphore.Weighted, budget *downloadBudget) (entry preparedEntry) {
 	response, err := s.get(ctx, item.URL)
 	if err != nil {
@@ -220,6 +230,7 @@ func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir
 	return preparedEntry{zipEntry: zipEntry{name: item.Name, checksum: checksum.Sum32(), size: n, compressed: n}, body: body}
 }
 
+// appendEntry 记下条目的 ZIP 偏移，并决定整条提交为分片还是进入固定分片缓冲。
 func appendEntry(sink *multipart, e preparedEntry, direct bool) (zipEntry, error) {
 	e.offset = sink.total
 	header := e.localHeader()
@@ -249,6 +260,7 @@ func appendEntry(sink *multipart, e preparedEntry, direct bool) (zipEntry, error
 	return e.zipEntry, err
 }
 
+// buildArchive 编排读取、顺序写 ZIP、并行上传和最终合并。失败路径等待上传退出并尝试撤销分片。
 func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit int64, progress archiveProgress, saveSize sourceSize, cancelStage func(string)) (string, int64, error) {
 	for _, item := range m.sources {
 		if !safeMember(item.Name) || len(item.Name) > math.MaxUint16 {
@@ -312,6 +324,7 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	}()
 	memory := semaphore.NewWeighted(entryMemoryLimit)
 	budget := &downloadBudget{limit: limit, progress: tracker}
+	// 进度协程独立于成员写入顺序，等待慢素材时也能上报传输字节。
 	reportCtx, stopReports := context.WithCancel(uploadCtx)
 	reportDone := make(chan struct{})
 	go func() {
@@ -329,6 +342,7 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	for first := 0; first < len(m.sources); first += sourcesPerGroup {
 		last := min(first+sourcesPerGroup, len(m.sources))
 		groupErr := func() error {
+			// 每个成员一个容量为一的通道。读取可以先完成，写入仍按通道索引顺序进行。
 			pending := make([]chan preparedEntry, last-first)
 			for n, item := range m.sources[first:last] {
 				pending[n] = make(chan preparedEntry, 1)
@@ -352,6 +366,7 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 					}
 				}
 			}()
+			// 按清单顺序取已准备的成员；已消费的槽位置空，供清理逻辑识别。
 			for n, out := range pending {
 				prepared := <-out
 				pending[n] = nil
@@ -412,6 +427,7 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		}
 		entries = append(entries, entry)
 	}
+	// 中央目录跟在成员正文之后。结束记录需要目录起点以及写入目录后增加的长度。
 	offset := sink.total
 	for _, entry := range entries {
 		if _, err = sink.Write(entry.centralHeader()); err != nil {
@@ -426,6 +442,7 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		return "", 0, err
 	}
 	sink.wg.Wait()
+	// 先让后台进度协程退出，再同步上报确认阶段，避免进度回调并发写库。
 	stopAndWait()
 	if err = context.Cause(uploadCtx); err != nil {
 		return "", 0, err

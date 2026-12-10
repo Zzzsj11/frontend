@@ -1,11 +1,14 @@
+import { verifyMaterialDownloads } from '../export-acceptance'
 import { selectDropdown } from '../select'
 import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { agentTestHeaders, remoteCredentials, testRunId } from '../env'
 
+const exportOnly = process.env.REAL_E2E_PHASE === 'general-export'
+if (exportOnly) test.use({ serviceWorkers: 'block', trace: 'off' })
 test.skip(
-  process.env.REAL_GENERATION_E2E !== '1',
+  !exportOnly && process.env.REAL_GENERATION_E2E !== '1',
   'requires real model, image, video and TOS providers',
 )
 test.setTimeout(90 * 60 * 1000)
@@ -24,7 +27,6 @@ const projectSuffix = process.env.REAL_E2E_PROJECT_SUFFIX
   : ''
 mkdirSync(output, { recursive: true })
 const generalOnly = process.env.REAL_E2E_PHASE === 'general'
-const exportOnly = process.env.REAL_E2E_PHASE === 'general-export'
 const assOnly = process.env.REAL_E2E_PHASE === 'ass'
 const smokeMode = process.env.REAL_E2E_SMOKE === '1'
 if (smokeMode && !process.env.PLAYWRIGHT_BASE_URL && !process.env.REMOTE_API_BASE_URL) {
@@ -110,9 +112,12 @@ async function generateAllMedia(page: Page, count: number, prefix: string) {
   await capture(page, `${prefix}-material-export-complete`)
 }
 
-test('ASS and general storyboard complete real frontend journeys through generated videos', async ({
-  page,
-}) => {
+const journey = exportOnly
+  ? 'export and download completed materials without model calls'
+  : 'ASS and general storyboard complete real frontend journeys through generated videos'
+
+test(journey, async ({ page, baseURL }) => {
+  if (exportOnly) return verifyMaterialDownloads(page, baseURL!, capture)
   await page.route('**/api/**', (route) =>
     route.continue({ headers: { ...route.request().headers(), ...agentTestHeaders(runId) } }),
   )
@@ -121,39 +126,6 @@ test('ASS and general storyboard complete real frontend journeys through generat
   await page.getByLabel('密码').fill(password)
   await page.getByRole('button', { name: '登录' }).click()
   await expect(page.getByRole('heading', { name: '视频编辑器' })).toBeVisible()
-  if (exportOnly) {
-    if (resumeGeneralProject) {
-      const folder = page.getByRole('button', { name: resumeGeneralProject, exact: true })
-      if ((await folder.getAttribute('aria-expanded')) !== 'true') await folder.click()
-      await page
-        .locator('.song-group')
-        .filter({ has: folder })
-        .locator('.task-main')
-        .first()
-        .click()
-    } else {
-      await page
-        .getByRole('button', { name: /通用 MV 视频 ·/ })
-        .last()
-        .click()
-    }
-    await expect(page.locator('.line-wrapper a.download-btn')).toHaveCount(smokeMode ? 1 : 2, {
-      timeout: 30_000,
-    })
-    await page.locator('.line-wrapper .shot-thumb').first().click()
-    const editor = page.locator('.modal').filter({ hasText: '编辑视频内容' })
-    if (await editor.isVisible()) await editor.getByTitle('关闭').click()
-    await expect(page.locator('.player-panel video')).toBeVisible()
-    await capture(page, 'general-video-player-ready')
-    await page.getByRole('button', { name: '导出素材', exact: true }).click()
-    await expect(page.getByRole('button', { name: '下载素材', exact: true })).toBeVisible({
-      timeout: 5 * 60_000,
-    })
-    await capture(page, 'general-material-export-complete')
-    await expect(page.locator('[role="alertdialog"]')).toHaveCount(0)
-    await capture(page, 'both-journeys-final-state')
-    return
-  }
   if (!generalOnly) await capture(page, 'login-and-empty-workspace')
 
   if (!generalOnly) {

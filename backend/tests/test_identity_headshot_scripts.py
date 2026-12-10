@@ -259,7 +259,7 @@ def replacer(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "backend"))
     database = ModuleType("app.database")
     database.session_factory = Mock(side_effect=AssertionError("DB session must be mocked"))
-    providers = ModuleType("app.providers")
+    providers = ModuleType("app.media_providers.portraits")
     providers.create_real_face_asset = AsyncMock(return_value="asset://mock-yinghe")
     storage = ModuleType("app.storage")
     storage.get_storage = Mock(
@@ -268,7 +268,7 @@ def replacer(monkeypatch):
         )
     )
     monkeypatch.setitem(sys.modules, "app.database", database)
-    monkeypatch.setitem(sys.modules, "app.providers", providers)
+    monkeypatch.setitem(sys.modules, "app.media_providers.portraits", providers)
     monkeypatch.setitem(sys.modules, "app.storage", storage)
     monkeypatch.setattr("dotenv.load_dotenv", Mock())
     return _load_script("replace-digital-human-assets")

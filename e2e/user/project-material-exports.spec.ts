@@ -5,6 +5,8 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
 }) => {
   let complete = false
   const submitted: string[] = []
+  let directoryRequests = 0
+  let inactiveCompleted = 17
   let attempts = 0
   let activeExports = false
   let firstReady = false
@@ -44,7 +46,20 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
     if (path === '/api/material-exports/bundle') {
       return route.fulfill({ json: bundleItem() })
     }
+    if (path === '/api/sidebar/video-progress') {
+      expect(route.request().headers()['x-polling']).toBe('1')
+      return route.fulfill({
+        json: {
+          progress: {
+            one: { completed: 0, total: 19 },
+            two: { completed: inactiveCompleted, total: 19 },
+          },
+          nextCursor: null,
+        },
+      })
+    }
     if (path === '/api/projects') {
+      directoryRequests++
       return route.fulfill({
         json: [
           {
@@ -150,7 +165,34 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
         .use(pinia)
         .mount('#fixture')
     })
+  const expectSeparateRows = async () => {
+    const folder = page.locator('.song-folder').filter({ hasText: '追梦' })
+    for (const width of [232, 392]) {
+      await page.locator('#fixture').evaluate((element, size) => {
+        element.style.width = `${size}px`
+      }, width)
+      await expect
+        .poll(() =>
+          folder.evaluate((element) => {
+            const heading = element.querySelector('.folder-main')!.getBoundingClientRect()
+            const status = element.querySelector('[role="status"]')!.getBoundingClientRect()
+            const buttons = [...element.querySelectorAll('.operation-buttons button')].map(
+              (button) => button.getBoundingClientRect(),
+            )
+            return (
+              heading.bottom <= status.top &&
+              buttons.length >= 2 &&
+              buttons.every(
+                (button) => status.bottom <= button.top && button.top === buttons[0].top,
+              )
+            )
+          }),
+        )
+        .toBe(true)
+    }
+  }
   await mount()
+  await expect(page.getByText('各子项目开始打包时确定视频版本，排队期间仍可改选。')).toBeVisible()
   await expect(page.getByRole('button', { name: /分镜一.*已完成/ })).toBeVisible()
   await expect(page.getByRole('button', { name: /分镜二.*未完成：17\/19/ })).toBeVisible()
   await page.getByRole('button', { name: '导出全部' }).click()
@@ -159,6 +201,12 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   expect(submitted).toEqual([])
   await modal.getByRole('button', { name: '确定' }).click()
 
+  const directoriesBeforeRefresh = directoryRequests
+  inactiveCompleted = 18
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.getByRole('button', { name: /分镜二.*未完成：18\/19/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: /分镜一.*已完成/ })).toBeVisible()
+  expect(directoryRequests).toBe(directoriesBeforeRefresh)
   complete = true
   await page.getByRole('button', { name: '导出全部' }).click()
   await expect(page.getByRole('status')).toHaveText('等待导出队列空位')
@@ -183,7 +231,8 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   await page.getByRole('button', { name: '取消', exact: true }).click()
   expect((await cancellation).ok()).toBe(true)
   await expect(page.getByRole('status')).toHaveText('正在取消')
-  await expect(page.getByText(/停止素材传输.*已等待 [5-9] 秒/)).toBeVisible()
+  await expect(page.getByText(/停止素材传输.*已等待 (?:[5-9]|\d{2,}) 秒/)).toBeVisible()
+  await expectSeparateRows()
   cleanupStage = '清理 OSS 上传分片'
   await page.reload()
   await mount()
@@ -197,10 +246,22 @@ test('sidebar shows progress, blocks missing videos and downloads one project ar
   await expect(page.getByRole('status')).toHaveText('已取消')
   await expect(page.getByRole('button', { name: '下载全部' })).toBeEnabled()
 
+  await page.getByRole('button', { name: '关闭取消提示' }).click()
+  await expect(page.getByRole('status')).toHaveCount(0)
+  await expect(page.locator('.operation-buttons button')).toHaveText(['导出全部', '下载全部'])
+  await page.reload()
+  await mount()
+  await expect(page.getByRole('status')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '下载全部' })).toBeEnabled()
+
   firstReady = false
   await page.getByRole('button', { name: '导出全部' }).click()
   await expect(page.getByRole('status')).toHaveText('正在导出 1/2')
   await page.getByRole('button', { name: '取消', exact: true }).click()
   await expect(page.getByRole('status')).toHaveText('已取消，保留 1 个已导出子项目')
+  await expectSeparateRows()
+  await page.getByRole('button', { name: '关闭取消提示' }).click()
+  await expect(page.getByRole('status')).toHaveCount(0)
+  await expect(page.locator('.operation-buttons button')).toHaveText(['导出全部', '下载全部'])
   await expect(page.getByRole('button', { name: '导出全部' })).toBeEnabled()
 })

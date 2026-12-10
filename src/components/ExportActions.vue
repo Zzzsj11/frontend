@@ -162,6 +162,9 @@ const stageIndex = (item: MaterialExport) =>
           查看进度
         </button>
       </div>
+      <small v-if="kind === 'materials'" class="hint"
+        >素材包采用开始打包时选中的视频版本，排队期间仍可改选。</small
+      >
       <small v-if="kind === 'video' && unavailable(kind)" class="hint">{{
         store.lines.length ? `还有 ${missing} 段视频未完成` : '暂无可合成分镜'
       }}</small>

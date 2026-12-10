@@ -1,0 +1,195 @@
+.gen-input {
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--text);
+  outline: none;
+  background: var(--palette-ffffff);
+}
+.gen-input:focus {
+  border-color: var(--primary);
+}
+.gen-desc {
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--text);
+  outline: none;
+  resize: vertical;
+  background: var(--palette-ffffff);
+}
+.gen-desc:focus {
+  border-color: var(--primary);
+}
+.gen-error {
+  font-size: var(--font-sm);
+  color: var(--primary-active);
+  margin-right: auto;
+}
+.readonly-tip {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-light);
+  color: var(--palette-a85d29);
+  font-size: var(--font-sm);
+}
+.edit-form :disabled {
+  background: var(--palette-f5f3f1);
+  color: var(--palette-887d74);
+  cursor: not-allowed;
+}
+/* 数字人编辑弹窗 */
+.edit-body {
+  display: flex;
+  gap: 16px;
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+.edit-portrait {
+  position: relative;
+  flex: 0 0 200px;
+  aspect-ratio: 3 / 4;
+  align-self: flex-start;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--surface-muted);
+}
+.edit-portrait img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.edit-regen-mask {
+  position: absolute;
+  inset: 0;
+  background: var(--palette-rgba-0-0-0-0-55);
+  color: var(--palette-ffffff);
+  font-size: var(--font-sm);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.edit-form {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.edit-row {
+  display: flex;
+  gap: 10px;
+}
+.edit-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.edit-label {
+  font-size: var(--font-sm);
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-top: 4px;
+}
+.edit-prompt {
+  flex: 1;
+}
+.edit-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.edit-delete {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  border: 1px solid var(--primary-active);
+  background: var(--palette-ffffff);
+  color: var(--primary-active);
+  border-radius: var(--radius-sm);
+  padding: 7px 14px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.edit-delete:hover:not(:disabled) {
+  background: var(--primary-active);
+  color: var(--palette-ffffff);
+}
+.edit-delete:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.edit-regen {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--primary);
+  background: var(--primary-light);
+  color: var(--primary);
+  border-radius: var(--radius-sm);
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.edit-cast {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-dark);
+  background: var(--palette-ffffff);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.edit-cast:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.edit-cast.in {
+  border-color: var(--primary);
+  background: var(--primary-light);
+  color: var(--primary);
+}
+.edit-regen:hover:not(:disabled) {
+  background: var(--primary);
+  color: var(--palette-ffffff);
+}
+.edit-regen:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.edit-save {
+  border: none;
+  background: var(--primary);
+  color: var(--palette-ffffff);
+  border-radius: var(--radius-sm);
+  padding: 8px 22px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+.edit-save:hover:not(:disabled) {
+  opacity: 0.88;
+}
+.edit-save:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

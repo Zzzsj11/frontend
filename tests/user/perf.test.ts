@@ -25,7 +25,7 @@ describe('perf ring buffer aggregation', () => {
 
   it('aggregates API timings by path with count/avg/p95/max sorted by max desc', async () => {
     const perf = await fresh()
-    // 5 次请求：1 次 100ms、3 次 200ms、1 次 500ms → avg=220, p95=500, max=500
+    // 5 次请求：1 次 100ms、3 次 200ms、1 次 500ms → avg=240, p95=500, max=500
     for (let i = 0; i < 5; i++) {
       perf.recordApiTiming(timing('/api/tasks/t1', [100, 200, 200, 200, 500][i]))
     }
@@ -38,6 +38,12 @@ describe('perf ring buffer aggregation', () => {
     expect(task.avgMs).toBe(240)
     expect(task.p95Ms).toBe(500)
     expect(task.maxMs).toBe(500)
+  })
+
+  it('matches the server nearest-rank percentile for small samples', async () => {
+    const perf = await fresh()
+    for (const ms of [10, 20, 1000]) perf.recordApiTiming(timing('/api/example', ms))
+    expect(perf.apiTimingSummary()[0].p95Ms).toBe(1000)
   })
 
   it('filters slow API entries by threshold', async () => {

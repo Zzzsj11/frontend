@@ -55,7 +55,7 @@ export interface ServerMetricPoint {
 
 export interface ServerMonitoringSummary {
   latest: ServerMetricPoint | null
-  points: ServerMetricPoint[]
+  points: ServerHistoryPoint[]
   stale: boolean
   traffic: {
     month: string
@@ -100,8 +100,18 @@ export interface ServerMonitoringSummary {
   }>
 }
 
+export type ServerHistoryPoint = Pick<
+  ServerMetricPoint,
+  | 'capturedAt'
+  | 'cpuPercent'
+  | 'memoryUsedPercent'
+  | 'diskUsedPercent'
+  | 'networkTxBps'
+  | 'networkRxBps'
+>
+
 export const fetchServerMonitoring = (hours: number) =>
-  apiRequest<ServerMonitoringSummary>(`/admin/server-monitoring?hours=${hours}`)
+  apiRequest<ServerMonitoringSummary>(`/admin/server-monitoring?hours=${hours}&compact=true`)
 
 export const dryRunServerMaintenance = (action: string) =>
   apiRequest<{ id: string; status: string; dryRun: boolean; summary: string }>(

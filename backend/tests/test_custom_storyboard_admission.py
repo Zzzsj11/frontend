@@ -4,12 +4,14 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, select
 
-from app import custom_storyboard, domain
+from app import custom_storyboard
 from app.custom_storyboard import serve as run_custom_service
 from app.database import session_factory
 from app.jobs import jobs
 from app.models import DailyUsageQuotaModel, GenerationJobModel, ProjectTaskModel
 from app.story_bible import exact_durations
+from app.storyboards import execution as storyboard_execution
+from app.storyboards import general_execution, line_execution
 
 
 async def test_custom_groups_advance_from_durable_manifests_without_browser(client, monkeypatch):
@@ -33,8 +35,8 @@ async def test_custom_groups_advance_from_durable_manifests_without_browser(clie
         }
         return {"shots": [dict(shot, index=index) for index in range(2)], "usageRecords": []}
 
-    monkeypatch.setattr(domain, "generate_general_story_outline", generate_outline)
-    monkeypatch.setattr(domain, "generate_storyboard_line", AsyncMock(return_value={"scenePrompt": "海岸", "shotPrompt": "广角", "digitalHumanIds": [], "usage": {}}))
+    monkeypatch.setattr(general_execution, "generate_general_story_outline", generate_outline)
+    monkeypatch.setattr(line_execution, "generate_storyboard_line", AsyncMock(return_value={"scenePrompt": "海岸", "shotPrompt": "广角", "digitalHumanIds": [], "usage": {}}))
     url = f"/api/projects/{project['id']}/storyboards/general?compact=true"
     payload = {
         "genre": "流行歌曲",
@@ -60,7 +62,7 @@ async def test_custom_groups_advance_from_durable_manifests_without_browser(clie
     async with session_factory() as db:
         outlines = list(await db.scalars(by_kind.where(GenerationJobModel.kind == "general_outline")))
     for row in outlines:
-        await jobs.run_claimed(jobs._from_model(row), domain.run_storyboard_job)
+        await jobs.run_claimed(jobs._from_model(row), storyboard_execution.run_storyboard_job)
     assert sorted(outline_calls) == [1, 2]
     assert await custom_storyboard.admit_custom_lines(owner) == 2
     assert await custom_storyboard.admit_custom_lines(owner) == 0
@@ -73,7 +75,7 @@ async def test_custom_groups_advance_from_durable_manifests_without_browser(clie
             assert row.agent_run_id == client.headers["X-Agent-Run-Id"]
             assert row.test_run_id == client.headers["X-Test-Run-Id"]
             assert row.request["_textSelection"] == outlines[0].request["initialLineModel"]
-            await jobs.run_claimed(jobs._from_model(row), domain.run_storyboard_job)
+            await jobs.run_claimed(jobs._from_model(row), storyboard_execution.run_storyboard_job)
         assert await custom_storyboard.admit_custom_lines(owner) == (2 if iteration == 0 else 0)
     async with session_factory() as db:
         assert await db.scalar(quota) == before + 6
@@ -90,8 +92,9 @@ async def test_inline_recovery_only_reclaims_managed_outlines_after_lease_expire
     from datetime import timedelta
 
     from app.models import utcnow
-    from app.worker import _claim, _recover_stale
+    from app.worker_claims import _claim
     from app.worker_queues import MANAGED_STORYBOARD_QUEUE
+    from app.worker_recovery import _recover_stale
 
     provider = f"custom-lease-fixture-{uuid4()}"
     legacy, managed = (str(uuid4()) for _ in range(2))
@@ -124,8 +127,8 @@ async def test_exhausted_last_shot_finishes_group_and_batch(client, other_shot, 
     from datetime import timedelta
 
     from app.models import StoryboardLineModel, utcnow
-    from app.worker import MAX_INTERNAL_ATTEMPTS, _recover_stale
     from app.worker_queues import MANAGED_STORYBOARD_QUEUE
+    from app.worker_recovery import MAX_INTERNAL_ATTEMPTS, _recover_stale
 
     project = client.post("/api/projects", json={"name": "失租分镜"}).json()
     owner = client.get("/api/auth/me").json()["id"]
@@ -194,8 +197,8 @@ def test_embedded_worker_starts_committed_custom_outline_and_prompt_after_restar
     }
     outline = AsyncMock(return_value={"shots": [shot], "usageRecords": []})
     prompt = AsyncMock(return_value={"scenePrompt": "山中", "shotPrompt": "日出", "digitalHumanIds": [], "usage": {}})
-    monkeypatch.setattr(domain, "generate_general_story_outline", outline)
-    monkeypatch.setattr(domain, "generate_storyboard_line", prompt)
+    monkeypatch.setattr(general_execution, "generate_general_story_outline", outline)
+    monkeypatch.setattr(line_execution, "generate_storyboard_line", prompt)
     project = client.post("/api/projects", json={"name": "冷启动分镜"}).json()
     response = client.post(
         f"/api/projects/{project['id']}/storyboards/general?compact=true",

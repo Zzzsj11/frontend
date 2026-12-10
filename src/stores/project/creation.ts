@@ -1,3 +1,4 @@
+import { hasAvailableVideo } from '../../utils/videoProgress'
 import type {
   GeneralStoryboardRequest,
   GeneralStoryboardResult,
@@ -253,7 +254,9 @@ export const creationActions = {
   /** 随机通用没有图片/人物参考，创建任务后一次性把全部纯文本视频持久化入队。 */
   async _generateRandomShotsBatch(taskId: string, lines: ScriptLine[]) {
     const session = currentSession()
-    const targets = lines.filter((line) => !['done', 'generating'].includes(line.shot.status))
+    const targets = lines.filter(
+      (line) => !hasAvailableVideo(line) && line.shot.status !== 'generating',
+    )
     if (!targets.length) return
     for (const line of targets) {
       line.shot.status = 'generating'

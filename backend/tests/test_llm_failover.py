@@ -4,7 +4,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app import llm_failover, storyboard_prompt
+from app import config as app_config
+from app import error_logging, llm_failover
+from app.storyboard_prompts import model_call as outline_model_call
 
 
 class RedisState:
@@ -32,8 +34,8 @@ async def test_legacy_channels_do_not_switch_models(monkeypatch, channel):
     redis = RedisState()
     monkeypatch.setattr(llm_failover, "redis", redis)
     monkeypatch.setattr(llm_failover, "settings", replace(llm_failover.settings, llm_channel=channel))
-    monkeypatch.setattr(storyboard_prompt, "settings", replace(storyboard_prompt.settings, llm_channel=channel, llm_model="gpt-6.1-sol"))
-    monkeypatch.setattr(storyboard_prompt, "log_background_error", AsyncMock())
+    monkeypatch.setattr(app_config, "settings", replace(app_config.settings, llm_channel=channel, llm_model="gpt-6.1-sol"))
+    monkeypatch.setattr(error_logging, "log_background_error", AsyncMock())
     success = SimpleNamespace(
         id="fallback-response",
         choices=[SimpleNamespace(message=SimpleNamespace(content='{"scenePrompt":"河边","shotPrompt":"慢推","digitalHumanIds":[]}'))],
@@ -45,9 +47,9 @@ async def test_legacy_channels_do_not_switch_models(monkeypatch, channel):
 
     for _ in range(5):
         with pytest.raises(RuntimeError, match="supplier failed"):
-            await storyboard_prompt._call(client, [], 1400, usage_records=records, operation="storyboard_line")
+            await outline_model_call._call(client, [], 1400, usage_records=records, operation="storyboard_line")
     assert redis.value == 0
-    assert await storyboard_prompt._call(client, [], 1400, usage_records=records, operation="storyboard_line")
+    assert await outline_model_call._call(client, [], 1400, usage_records=records, operation="storyboard_line")
     assert [call.kwargs["model"] for call in create.await_args_list] == ["gpt-6.1-sol"] * 6
     assert records[-1]["model"] == "gpt-6.1-sol"
     assert redis.value == 0

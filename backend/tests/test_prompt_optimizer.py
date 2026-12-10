@@ -3,9 +3,9 @@ import time
 
 from sqlalchemy import select
 
-from app import admin as admin_module
 from app import creative as creative_module
 from app import prompt_optimizer
+from app.admin_routes import optimization
 from app.database import session_factory
 from app.models import PromptOptimizationTaskModel, TokenUsageModel
 from app.storage import is_user_owned_tos_url
@@ -24,7 +24,7 @@ def wait_for_task(client, path: str, expected: str = "succeeded") -> dict:
 
 def test_prompt_optimizer_status_is_admin_only(client, monkeypatch) -> None:
     monkeypatch.setattr(
-        admin_module,
+        optimization,
         "prompt_optimizer_provider_status",
         lambda: {
             "gemini": {"configured": True, "model": "gemini-3.7-flash", "keyTail": "…test"},
@@ -41,7 +41,7 @@ def test_prompt_optimizer_status_is_admin_only(client, monkeypatch) -> None:
 
 
 def test_prompt_optimizer_upload_registers_tos_and_runninghub(client, monkeypatch) -> None:
-    monkeypatch.setattr(admin_module, "_runninghub_guard", lambda: None)
+    monkeypatch.setattr(optimization, "_runninghub_guard", lambda: None)
 
     async def fake_put_image(_key, _content, _mime_type):
         return "https://tos.example/person.jpg", "https://tos.example/person-thumb.jpg"
@@ -50,8 +50,8 @@ def test_prompt_optimizer_upload_registers_tos_and_runninghub(client, monkeypatc
         assert filename == "person.jpg"
         return {"fileName": "rh-person.jpg", "downloadUrl": "https://rh.example/person.jpg", "size": "5"}
 
-    monkeypatch.setattr(admin_module, "put_image_with_thumbnail", fake_put_image)
-    monkeypatch.setattr(admin_module, "rh_upload_media", fake_rh_upload)
+    monkeypatch.setattr(optimization, "put_image_with_thumbnail", fake_put_image)
+    monkeypatch.setattr(optimization, "rh_upload_media", fake_rh_upload)
     response = client.post(
         "/api/admin/prompt-optimizer/upload",
         files={"file": ("person.jpg", b"image", "image/jpeg")},
@@ -64,14 +64,14 @@ def test_prompt_optimizer_upload_registers_tos_and_runninghub(client, monkeypatc
 
 def test_prompt_optimizer_gemini_records_user_task_and_usage(client, monkeypatch) -> None:
     monkeypatch.setattr(
-        admin_module,
+        optimization,
         "prompt_optimizer_provider_status",
         lambda: {
             "gemini": {"configured": True, "model": "gemini-3.7-flash", "keyTail": "…test"},
             "minimax": {"configured": False, "model": "MiniMax-H3", "keyTail": ""},
         },
     )
-    monkeypatch.setattr(admin_module, "is_user_owned_tos_url", lambda _url, _user_id: True)
+    monkeypatch.setattr(optimization, "is_user_owned_tos_url", lambda _url, _user_id: True)
 
     async def fake_optimize(**_kwargs):
         return {
@@ -126,14 +126,14 @@ def test_prompt_optimizer_gemini_records_user_task_and_usage(client, monkeypatch
 
 def test_prompt_optimizer_minimax_poll_records_usage_once(client, monkeypatch) -> None:
     monkeypatch.setattr(
-        admin_module,
+        optimization,
         "prompt_optimizer_provider_status",
         lambda: {
             "gemini": {"configured": False, "model": "gemini-3.7-flash", "keyTail": ""},
             "minimax": {"configured": True, "model": "MiniMax-H3", "keyTail": "…test"},
         },
     )
-    monkeypatch.setattr(admin_module, "is_user_owned_tos_url", lambda _url, _user_id: True)
+    monkeypatch.setattr(optimization, "is_user_owned_tos_url", lambda _url, _user_id: True)
 
     async def fake_create(**_kwargs):
         return {"taskId": "provider-task-1", "requestId": "minimax-request-1"}
@@ -196,7 +196,7 @@ def test_prompt_optimizer_minimax_poll_records_usage_once(client, monkeypatch) -
 
 def test_prompt_optimizer_rejects_non_tos_media(client, monkeypatch) -> None:
     monkeypatch.setattr(
-        admin_module,
+        optimization,
         "prompt_optimizer_provider_status",
         lambda: {
             "gemini": {"configured": True, "model": "gemini-3.7-flash", "keyTail": "…test"},

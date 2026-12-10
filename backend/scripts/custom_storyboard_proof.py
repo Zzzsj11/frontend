@@ -5,11 +5,13 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from app import custom_storyboard, domain
+from app import custom_storyboard
 from app.config import settings
 from app.database import session_factory
 from app.jobs import jobs
 from app.models import DailyUsageQuotaModel, GenerationJobModel, ProjectTaskModel, StoryboardLineModel, TokenUsageModel
+from app.storyboards import execution as storyboard_execution
+from app.storyboards import general_execution, line_execution
 from app.usage_quota import quota_date
 
 
@@ -64,18 +66,18 @@ async def verify_custom_batch(client, project_id, user_id, headers):
     mock_outline = {"shots": [dict(shot, index=i) for i in range(100)], "usageRecords": []}
     mock_line = {"scenePrompt": "山中", "shotPrompt": "日出", "digitalHumanIds": [], "usage": {}}
     with (
-        patch.object(domain, "generate_general_story_outline", new=AsyncMock(return_value=mock_outline)) as outlines,
-        patch.object(domain, "generate_storyboard_line", new=AsyncMock(return_value=mock_line)) as prompts,
+        patch.object(general_execution, "generate_general_story_outline", new=AsyncMock(return_value=mock_outline)) as outlines,
+        patch.object(line_execution, "generate_storyboard_line", new=AsyncMock(return_value=mock_line)) as prompts,
     ):
         for group in groups[:2]:
-            await jobs.run_claimed(jobs._from_model(group), domain.run_storyboard_job)
+            await jobs.run_claimed(jobs._from_model(group), storyboard_execution.run_storyboard_job)
         assert await custom_storyboard.admit_custom_lines(user_id) == 100
         assert await custom_storyboard.admit_custom_lines(user_id) == 0
         async with session_factory() as db:
             item = await db.scalar(query.where(row.kind == "storyboard_line", row.status == "queued").limit(1))
             assert item.agent_name == "code-agent" and item.agent_run_id and item.test_run_id
             assert item.generation_origin == "agent_test"
-        await jobs.run_claimed(jobs._from_model(item), domain.run_storyboard_job)
+        await jobs.run_claimed(jobs._from_model(item), storyboard_execution.run_storyboard_job)
         assert await custom_storyboard.admit_custom_lines(user_id) == 1
         assert await custom_storyboard.admit_custom_lines(user_id) == 0
         assert (outlines.await_count, prompts.await_count) == (2, 1)

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .agent_attribution import attribution_context
 from .config import settings
 from .database import session_factory
-from .generation_preferences import snapshot_text_selection
+from .generation_preferences import read_selection, snapshot_text_selection
 from .jobs import Job, jobs
 from .models import DigitalHumanModel, GenerationJobModel, ProjectModel, ProjectTaskModel, StoryboardLineModel, UserModel, utcnow
 from .redis_store import notify_worker
@@ -24,14 +24,15 @@ PROMPT_ADMISSION_LIMIT = 100
 
 async def reserve_custom_batch_quota(db: AsyncSession, user: UserModel, groups: int, shots: int) -> dict:
     """Accept the initial outlines and their exact number of prompts in the creation transaction."""
-    outline = await snapshot_text_selection(db, user.id, "general_outline")
-    line = outline if (user.generation_preferences or {}).get("text") else await snapshot_text_selection(db, user.id, "storyboard_line")
+    selection = await read_selection(db, user.id, "text")
+    outline = await snapshot_text_selection(db, user.id, "general_outline", selection=selection)
+    line = outline if selection else await snapshot_text_selection(db, user.id, "storyboard_line", selection=selection)
     await consume_daily_quota(db, user_id=user.id, category="chat", count=groups * (1 + shots), commit=False)
     return {"outline": outline, "line": line}
 
 
 async def enqueue_custom_outline(db: AsyncSession, task: ProjectTaskModel, user: UserModel, humans: list[DigitalHumanModel], line_ids: list[str], text_models: dict) -> Job:
-    from .domain import _identity_only_human
+    from .storyboards.characters import _identity_only_human
 
     job = await jobs.enqueue(
         db,
@@ -62,7 +63,7 @@ def pending_outlines():
 
 async def admit_custom_lines(user_id: str) -> int:
     """Atomically consume one slice of an original server-issued outline manifest."""
-    from .domain import _enqueue_storyboard_line, _running_line_count
+    from .storyboards.line_admission import _enqueue_storyboard_line, _running_line_count
 
     row = GenerationJobModel
     admitted = []
@@ -102,7 +103,7 @@ async def admit_custom_lines(user_id: str) -> int:
                 await db.scalars(
                     select(StoryboardLineModel)
                     .where(StoryboardLineModel.project_task_id == task.id, StoryboardLineModel.deleted_at.is_(None))
-                    .order_by(StoryboardLineModel.sort_order)
+                    .order_by(StoryboardLineModel.sort_order, StoryboardLineModel.id)
                 )
             )
             targets = [line for line in lines if line.id in remaining and line.generation_status == "pending"]

@@ -36,16 +36,16 @@ ALLOWED_UPLOAD_TYPES: dict[str, set[str]] = {
 }
 
 
-async def validate_av_content(filename: str, content_type: str, content: bytes) -> None:
+async def validate_av_content(filename: str, content_type: str, content: bytes, *, max_seconds: float | None = None) -> None:
     suffix = Path(filename).suffix.lower()
     with tempfile.TemporaryDirectory(prefix="mv-upload-validation-") as directory:
         path = Path(directory) / ("upload" + suffix)
         await asyncio.to_thread(path.write_bytes, content)
-        await validate_av_path(path, suffix, content_type)
+        await validate_av_path(path, suffix, content_type, max_seconds=max_seconds)
 
 
-async def validate_av_path(path: Path, suffix: str, content_type: str) -> None:
-    from .providers import _communicate_bounded
+async def validate_av_path(path: Path, suffix: str, content_type: str, *, max_seconds: float | None = None) -> None:
+    from app.media_providers.archive import _communicate_bounded
 
     process = await asyncio.create_subprocess_exec(
         "ffprobe",
@@ -54,7 +54,7 @@ async def validate_av_path(path: Path, suffix: str, content_type: str) -> None:
         "-v",
         "error",
         "-show_entries",
-        "format=format_name:stream=codec_type",
+        "format=format_name,duration:stream=codec_type",
         "-of",
         "json",
         str(path),
@@ -74,3 +74,11 @@ async def validate_av_path(path: Path, suffix: str, content_type: str) -> None:
     required = "video" if content_type.startswith("video/") else "audio"
     if process.returncode or required not in streams or not formats.intersection(FORMATS.get(suffix, set())):
         raise HTTPException(422, "文件内容与声明的音视频格式不一致")
+    if max_seconds is not None:
+        try:
+            seconds = float(metadata["format"]["duration"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(422, "无法读取素材时长") from exc
+        # 与执行阶段一致，允许封装带来的 0.1 秒时长舍入误差。
+        if not 0 < seconds <= max_seconds + 0.1:
+            raise HTTPException(422, f"参考视频或音频需在 {max_seconds:g} 秒以内")

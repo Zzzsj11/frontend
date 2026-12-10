@@ -7,11 +7,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_multi_user import create_and_login_user
 from test_mv_export import export_case as export_case
 
-from app import domain, worker
+from app import worker_claims
 from app.database import session_factory
 from app.jobs import jobs
+from app.material_exports import bundle as export_bundle
+from app.material_exports import bundle_execution
+from app.material_exports import export_routes as export_routes
 from app.models import GenerationJobModel, MaterialExportModel, ProjectTaskModel, ShotAssetModel, StoryboardLineModel
-from app.worker import _claim_batch, _runner
+from app.worker_claims import _claim_batch
+from app.worker_runners import _runner
 
 
 def test_project_material_batch_preflight_bundle_and_access(client, export_case, monkeypatch):
@@ -74,7 +78,9 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
     asyncio.run(child_exports_ready())
     assert all(item["status"] == "ready" for item in client.get(base, headers=headers).json())
     assert not client.get("/api/projects", headers=headers).json()[0].get("hasActiveMaterialExports")
-    monkeypatch.setattr(domain, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
+    # Bundle admission and the download endpoint independently check ownership.
+    monkeypatch.setattr(export_bundle, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
+    monkeypatch.setattr(export_routes, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
     response = client.post(f"{base}/bundle", headers=headers)
     assert response.status_code == 202, response.text
     bundle = response.json()
@@ -95,9 +101,9 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
         await finishing(2048, 1024)
         return "https://test.tos/bundle.zip", 2048
 
-    monkeypatch.setattr(domain, "stream_material_zip", stream)
+    monkeypatch.setattr(bundle_execution, "stream_material_zip", stream)
     sign = AsyncMock(return_value="https://download.example/bundle.zip")
-    monkeypatch.setattr(domain, "sign_attachment_url", sign)
+    monkeypatch.setattr(export_routes, "sign_attachment_url", sign)
 
     async def run_bundle():
         async with session_factory() as db:
@@ -110,12 +116,12 @@ def test_project_material_batch_preflight_bundle_and_access(client, export_case,
 
 
 def test_worker_drains_one_project_before_claiming_the_next(monkeypatch):
-    monkeypatch.setattr(worker, "settings", replace(worker.settings, export_concurrency=5))
+    monkeypatch.setattr(worker_claims, "settings", replace(worker_claims.settings, export_concurrency=5))
 
     async def exercise():
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        monkeypatch.setattr(worker, "session_factory", sessions)
+        monkeypatch.setattr(worker_claims, "session_factory", sessions)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(GenerationJobModel.__table__.create)
@@ -165,8 +171,9 @@ def test_cancel_project_batch_preserves_previous_zip_and_is_owner_scoped(client,
             await db.commit()
 
     asyncio.run(prepare_archive())
-    monkeypatch.setattr(domain, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
-    monkeypatch.setattr(domain, "sign_attachment_url", AsyncMock(return_value="https://download.example/previous.zip"))
+    monkeypatch.setattr(export_bundle, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
+    monkeypatch.setattr(export_routes, "is_user_owned_tos_url", lambda url, user: url.startswith("https://test.tos/"))
+    monkeypatch.setattr(export_routes, "sign_attachment_url", AsyncMock(return_value="https://download.example/previous.zip"))
     batch = client.post(base, headers=headers).json()[0]
     cancel_path = f"{base}/{batch['metadata']['projectBatchId']}/cancel"
     _, foreign = create_and_login_user(client, "foreign-cancel-exports")
