@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -110,6 +111,7 @@ type entryBody struct {
 	reserved int64
 	data     bytes.Buffer
 	file     *os.File
+	borrowed bool
 }
 
 // Write 暂存成员数据。超过内存预留时将已读数据移入临时文件，并继续写盘。
@@ -143,7 +145,7 @@ func (b *entryBody) releaseMemory() {
 // close 释放成员持有的预算和临时文件。
 func (b *entryBody) close() {
 	b.releaseMemory()
-	if b.file != nil {
+	if b.file != nil && !b.borrowed {
 		_ = b.file.Close()
 		_ = os.Remove(b.file.Name())
 	}
@@ -187,7 +189,14 @@ type preparedEntry struct {
 
 // prepareEntry 在同一次读取中完成暂存、长度检查和 CRC32 计算。返回正文及写 ZIP 头所需元数据。
 func (s storage) prepareEntry(ctx context.Context, item source, limit int64, dir string, memory *semaphore.Weighted, budget *downloadBudget) (entry preparedEntry) {
-	response, err := s.get(ctx, item.URL)
+
+	var response *http.Response
+	var err error
+	if s.pool != nil {
+		response, err = s.fetchArchive(ctx, item, limit)
+	} else {
+		response, err = s.get(ctx, item.URL)
+	}
 	if err != nil {
 		return preparedEntry{err: err}
 	}
@@ -242,6 +251,9 @@ func appendEntry(sink *multipart, e preparedEntry, direct bool) (zipEntry, error
 	var body io.Reader = bytes.NewReader(e.body.data.Bytes())
 	if e.body.file != nil {
 		body = e.body.file
+		if e.body.borrowed {
+			body = &spoolReader{file: e.body.file}
+		}
 	}
 	reader := io.MultiReader(bytes.NewReader(header), body)
 	if direct && size >= minMultipartPart && size <= directPartLimit && (len(sink.pending) == 0 || len(sink.pending) >= minMultipartPart) {
@@ -277,13 +289,22 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		}
 		_ = os.RemoveAll(dir)
 	}()
+	if s.bundleIO != nil && m.bundle {
+		if err := s.bundleSizes(ctx, m.sources, limit); err != nil {
+			return "", 0, err
+		}
+	}
 	upload, err := s.bucket.InitiateMultipartUpload(key, oss.ContentType("application/zip"), oss.WithContext(ctx))
 	if err != nil {
 		return "", 0, errors.New("OSS multipart initialization failed")
 	}
 	uploadCtx, cancel := context.WithCancelCause(ctx)
-	buffers := make(chan []byte, fixedPartBuffers)
-	for range fixedPartBuffers {
+	bufferCount := fixedPartBuffers
+	if s.bundleIO != nil && m.bundle {
+		bufferCount = 2
+	}
+	buffers := make(chan []byte, bufferCount)
+	for range bufferCount {
 		buffers <- nil // Reserve a slot now and allocate its buffer on first use.
 	}
 	sourceCap := min(int64(sourceLimit), limit)
@@ -299,6 +320,9 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		}
 	}
 	sink := &multipart{progress: tracker, ctx: uploadCtx, cancel: cancel, bucket: s.bucket, upload: upload, limit: limit, slots: make(chan struct{}, sourcesPerGroup), buffers: buffers}
+	if m.bundle {
+		sink.bundleIO = s.bundleIO
+	}
 	done, completing := false, false
 	defer func() {
 		cancel(nil)
@@ -322,7 +346,13 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 			}
 		}
 	}()
-	memory := semaphore.NewWeighted(entryMemoryLimit)
+	groupSize := sourcesPerGroup
+	var memoryLimit int64 = entryMemoryLimit
+	if slots := poolCapacity(s); slots > 0 {
+		groupSize = slots
+		memoryLimit = 64 << 20
+	}
+	memory := semaphore.NewWeighted(memoryLimit)
 	budget := &downloadBudget{limit: limit, progress: tracker}
 	// 进度协程独立于成员写入顺序，等待慢素材时也能上报传输字节。
 	reportCtx, stopReports := context.WithCancel(uploadCtx)
@@ -339,15 +369,30 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 	// Keep room for any fixed-size parts as well as entry-aligned parts.
 	direct := (limit+partSize-1)/partSize+int64(len(m.sources))+1 <= maxMultipartParts
 	entries := make([]zipEntry, 0, len(m.sources)+1)
-	for first := 0; first < len(m.sources); first += sourcesPerGroup {
-		last := min(first+sourcesPerGroup, len(m.sources))
+	for first := 0; first < len(m.sources); first += groupSize {
+		last := min(first+groupSize, len(m.sources))
 		groupErr := func() error {
+			var files spoolFiles
+			if s.jobs != nil {
+				var err error
+				files, err = s.bundleIO.reserve(uploadCtx, dir, m.sources[first:last], tracker)
+				if err != nil {
+					return err
+				}
+				defer files.close()
+				defer sink.wg.Wait()
+			}
 			// 每个成员一个容量为一的通道。读取可以先完成，写入仍按通道索引顺序进行。
 			pending := make([]chan preparedEntry, last-first)
 			for n, item := range m.sources[first:last] {
 				pending[n] = make(chan preparedEntry, 1)
 				go func(out chan preparedEntry) {
-					entry := s.prepareEntry(uploadCtx, item, sourceCap, dir, memory, budget)
+					var entry preparedEntry
+					if files != nil {
+						entry = s.prepareJobEntry(uploadCtx, item, sourceCap, files[n], budget)
+					} else {
+						entry = s.prepareEntry(uploadCtx, item, sourceCap, dir, memory, budget)
+					}
 					if entry.err != nil {
 						cancel(entry.err)
 					} else {
@@ -459,6 +504,9 @@ func (s storage) buildArchive(ctx context.Context, key string, m manifest, limit
 		return "", 0, errors.New("OSS multipart completion failed")
 	}
 	done = true
+	if sink.bundleIO != nil {
+		log.Print("bundle OSS upload completed")
+	}
 	address := url.URL{Scheme: "https", Host: s.host, Path: "/" + key}
 	return address.String(), sink.total, nil
 }

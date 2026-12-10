@@ -16,6 +16,7 @@ import (
 type job struct {
 	ID, Export, User, Project, Task string
 	Attempt                         int
+	receipt                         *archiveIdentity
 }
 type repository struct {
 	db           *pgxpool.Pool
@@ -49,9 +50,10 @@ func (r repository) claim(ctx context.Context, capacity, free int) ([]job, error
   SELECT project_id FROM generation_jobs WHERE kind='export' AND deleted_at IS NULL AND status IN ('queued','running')
   ORDER BY (status='running') DESC,created_at,id LIMIT 1
  ), next AS (
-  SELECT j.id FROM generation_jobs j JOIN leader l ON j.project_id IS NOT DISTINCT FROM l.project_id
+  SELECT j.id FROM generation_jobs j CROSS JOIN leader l
   LEFT JOIN material_exports e ON e.id=j.request->>'export_id' AND e.generation_job_id=j.id
   WHERE j.kind='export' AND j.status='queued' AND j.deleted_at IS NULL
+   AND (j.project_id IS NOT DISTINCT FROM l.project_id OR e.export_kind='project_materials')
   ORDER BY j.created_at,e.created_at NULLS LAST,j.id LIMIT $1 FOR UPDATE OF j SKIP LOCKED
  )
  UPDATE generation_jobs j SET status='running',phase='executing',worker_id=$2,claimed_at=now(),started_at=coalesce(started_at,now()),
@@ -207,8 +209,12 @@ func (r repository) finish(ctx context.Context, j job, archive string, size int6
 			_, err := tx.Exec(ctx, `UPDATE generation_jobs SET status='failed',phase='failed',error=$2,finished_at=now(),updated_at=now(),worker_id=NULL,heartbeat_at=NULL,lease_expires_at=NULL WHERE id=$1`, j.ID, failure)
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE material_exports SET status='ready',stage='导出完成',progress=100,archive_url=$4,archive_size=$5,finished_at=now(),updated_at=now(),error=NULL
-  WHERE id=$1 AND generation_job_id=$2 AND user_id=$3 AND deleted_at IS NULL AND status IN ('queued','running','ready')`, j.Export, j.ID, j.User, archive, size)
+		metadata := map[string]any{}
+		if j.receipt != nil && j.receipt.ETag != "" {
+			metadata["archiveIdentity"] = j.receipt
+		}
+		tag, err := tx.Exec(ctx, `UPDATE material_exports SET status='ready',stage='导出完成',progress=100,archive_url=$4,archive_size=$5,result_metadata=(coalesce(result_metadata::jsonb,'{}'::jsonb) || $6::jsonb)::json,finished_at=now(),updated_at=now(),error=NULL
+  WHERE id=$1 AND generation_job_id=$2 AND user_id=$3 AND deleted_at IS NULL AND status IN ('queued','running','ready')`, j.Export, j.ID, j.User, archive, size, metadata)
 		if err != nil {
 			return err
 		}
@@ -229,20 +235,23 @@ AND old.status='ready' AND old.deleted_at IS NULL`, j.Export); err != nil {
 }
 
 type source struct {
-	URL   string `json:"url"`
-	Name  string `json:"arcname"`
-	Bytes int64  `json:"bytes"`
-	ID    string
-	Label string
-	Code  string
-	Scope string
+	URL      string `json:"url"`
+	Name     string `json:"arcname"`
+	Bytes    int64  `json:"bytes"`
+	ID       string
+	Label    string
+	Code     string
+	Scope    string
+	Identity *archiveIdentity `json:"archiveIdentity,omitempty"`
 }
 type manifest struct {
-	sources   []source
-	markdown  string
-	bundle    bool
-	readyURL  string
-	readySize int64
+	receipt    *archiveIdentity
+	checkpoint copyCheckpoint
+	sources    []source
+	markdown   string
+	bundle     bool
+	readyURL   string
+	readySize  int64
 }
 
 // manifest 用可重复读快照检查所有权和导出状态。子项目读当前分镜及人物，主项目汇总读已保存的成员清单。
@@ -267,14 +276,17 @@ func (r repository) manifest(ctx context.Context, j job) (manifest, error) {
 		return m, nil
 	}
 	if kind == "project_materials" {
-		var data struct{ Members []source }
+		var data struct {
+			Members    []source
+			Checkpoint copyCheckpoint `json:"_ossCopy"`
+		}
 		if err := json.Unmarshal(snapshot, &data); err != nil {
 			return m, err
 		}
 		if len(data.Members) == 0 {
 			return m, errors.New("empty project bundle")
 		}
-		m.sources, m.bundle = data.Members, true
+		m.sources, m.bundle, m.checkpoint = data.Members, true, data.Checkpoint
 		return m, nil
 	}
 	if kind != "materials" {

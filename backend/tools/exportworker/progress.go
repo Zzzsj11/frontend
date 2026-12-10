@@ -10,12 +10,13 @@ import (
 type archiveSnapshot struct {
 	count                                           int
 	read, expected, uploaded, zipBytes, archiveSize int64
-	hasUnknownSize                                  bool
+	hasUnknownSize, waitDisk                        bool
 }
 
 type archiveProgress func(archiveSnapshot) error
 
 type transferProgress struct {
+	waitDisk atomic.Bool
 	changed  chan struct{}
 	count    atomic.Int64
 	expected atomic.Int64
@@ -72,7 +73,7 @@ func (p *transferProgress) report(ctx context.Context, cancel context.CancelCaus
 			return
 		}
 		snapshot := archiveSnapshot{
-			count: int(p.count.Load()), read: budget.received.Load(), expected: p.expected.Load(),
+			waitDisk: p.waitDisk.Load(), count: int(p.count.Load()), read: budget.received.Load(), expected: p.expected.Load(),
 			uploaded: p.uploaded.Load(), zipBytes: p.zipBytes.Load(), hasUnknownSize: p.unknown.Load() > 0,
 		}
 		if err := publish(snapshot); err != nil {
@@ -101,6 +102,9 @@ func (p archiveSnapshot) display(total int) (int, string) {
 	const mib = 1 << 20
 	if p.count == total {
 		return 5 + readPoints + uploadPoints, fmt.Sprintf("正在打包并上传，OSS 已确认 %.1f MiB", float64(p.uploaded)/mib)
+	}
+	if p.waitDisk {
+		return 5 + readPoints + uploadPoints, "等待临时磁盘空间"
 	}
 	return 5 + readPoints + uploadPoints, fmt.Sprintf("已读取 %.1f MiB（%d/%d 份），OSS 已确认 %.1f MiB",
 		float64(p.read)/mib, p.count, total, float64(p.uploaded)/mib)

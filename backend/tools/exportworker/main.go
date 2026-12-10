@@ -25,6 +25,14 @@ func main() {
 
 // run 装载配置并注册 worker。health 子命令只检查当前主机的数据库心跳。
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "job" {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		defer cancel()
+		return runJobPod(ctx)
+	}
+	if len(os.Args) == 2 && os.Args[1] == "node" {
+		return runNode()
+	}
 	if err := loadSecrets(); err != nil {
 		return err
 	}
@@ -59,6 +67,26 @@ func run() error {
 	store, err := newStorage(c)
 	if err != nil {
 		return errors.New("unable to initialize OSS")
+	}
+	store.jobs, err = loadJobRunner(jobDir(), env("DEPLOYMENT_TIER", "test"))
+	if err != nil {
+		return err
+	}
+	if store.jobs != nil {
+		defer store.jobs.close()
+		store.bundleIO, err = newBundleIO()
+		if err != nil {
+			return err
+		}
+	} else {
+		store.pool, err = loadNodePool()
+		if err != nil {
+			return err
+		}
+	}
+	if slots := poolCapacity(store); slots > 0 {
+		c.slots = slots
+		c.workers = slots
 	}
 	var suffix [8]byte
 	if _, err = rand.Read(suffix[:]); err != nil {
@@ -190,6 +218,7 @@ func execute(r repository, store storage, c config, j job) {
 			}
 		}
 	}()
+	j.receipt = &archiveIdentity{}
 	archive, size, err := process(ctx, r, store, c, j)
 	failure := ""
 	if err != nil && !errors.Is(context.Cause(ctx), errCancelRequested) && !errors.Is(err, errCancelRequested) {
@@ -243,14 +272,29 @@ func process(ctx context.Context, r repository, store storage, c config, j job) 
 	if err = r.progress(ctx, j, 5, 0, len(m.sources), 0, 0, "正在整理视频脚本与素材"); err != nil {
 		return "", 0, err
 	}
-	return store.buildArchive(ctx, key, m, c.limit, func(snapshot archiveSnapshot) error {
+	report := func(snapshot archiveSnapshot) error {
 		percent, stage := snapshot.display(len(m.sources))
 		return r.progress(ctx, j, percent, snapshot.count, len(m.sources), snapshot.read, snapshot.archiveSize, stage)
-	}, func(item source, size int64) error {
+	}
+	saveSize := func(item source, size int64) error {
 		_, err := r.db.Exec(ctx, `UPDATE digital_humans SET avatar_file_size=$4,updated_at=now() WHERE id=$1 AND user_id=$2 AND avatar_url=$3
    AND scope='private' AND deleted_at IS NULL AND avatar_file_size IS NULL`, item.ID, j.User, item.URL, size)
 		return err
-	}, func(stage string) {
+	}
+	m.receipt = j.receipt
+	if m.bundle && store.jobs != nil {
+		plan, err := store.planBundle(j.User, m.sources, c.limit)
+		if err != nil {
+			return "", 0, err
+		}
+		if plan != nil {
+			return store.copyBundle(ctx, r, j, key, m, plan, report)
+		}
+	}
+	if poolCapacity(store) > 0 && !m.bundle {
+		return store.pooledArchive(ctx, key, m, c.limit, report, saveSize)
+	}
+	return store.buildArchive(ctx, key, m, c.limit, report, saveSize, func(stage string) {
 		r.reportCancellationStage(j, stage)
 	})
 }

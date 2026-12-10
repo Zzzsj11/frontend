@@ -156,6 +156,10 @@ services:
 
   worker-export:
     extends: worker-media
+    environment:
+      EXPORT_BUNDLE_RECEIVE_MIB_S: ${EXPORT_BUNDLE_RECEIVE_MIB_S:-64}
+      EXPORT_BUNDLE_UPLOAD_MIB_S: ${EXPORT_BUNDLE_UPLOAD_MIB_S:-64}
+      EXPORT_TEMP_RESERVE_MB: ${EXPORT_TEMP_RESERVE_MB:-1024}
     stop_grace_period: 30m
     entrypoint: ['/usr/local/bin/mv-export-worker']
     command: []
