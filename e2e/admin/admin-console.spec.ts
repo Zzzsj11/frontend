@@ -1,13 +1,30 @@
 import { selectDropdown } from '../select'
 import { expect, test } from '@playwright/test'
+import { randomBytes } from 'node:crypto'
 import { agentTestHeaders, remoteCredentials, testRunId } from '../env'
 test.skip(!process.env.ADMIN_CONSOLE_E2E, 'set ADMIN_CONSOLE_E2E=1')
 const { username, password } = remoteCredentials()
 const runId = testRunId()
+const attribution = agentTestHeaders(runId)
+
+test.beforeEach(async ({ context }) => {
+  await context.route('**/api/**', (route) => {
+    const request = route.request()
+    // Entering the workspace can acknowledge a previously opened job on a shared account.
+    if (
+      request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/generations/observed'
+    ) {
+      test
+        .info()
+        .annotations.push({ type: 'isolated-write', description: 'generation result receipt' })
+      return route.fulfill({ json: { ok: true } })
+    }
+    return route.continue({ headers: { ...request.headers(), ...attribution } })
+  })
+})
+
 test('administrator can inspect dashboard, models, errors and audit logs', async ({ page }) => {
-  await page.route('**/api/**', (route) =>
-    route.continue({ headers: { ...route.request().headers(), ...agentTestHeaders(runId) } }),
-  )
   await page.goto('/login')
   await page.getByLabel('用户名').fill(username)
   await page.getByLabel('密码').fill(password)
@@ -15,7 +32,9 @@ test('administrator can inspect dashboard, models, errors and audit logs', async
     (r) => r.url().includes('/api/auth/login') && r.request().method() === 'POST',
   )
   await page.getByRole('button', { name: '登录' }).click()
-  expect((await login).ok()).toBeTruthy()
+  const loginResponse = await login
+  expect(loginResponse.ok()).toBeTruthy()
+  const { accessToken } = await loginResponse.json()
   await expect(page).toHaveURL(/\/projects/)
   await page.goto('/admin')
   await expect(page.locator('.app-header')).toHaveCount(0)
@@ -112,10 +131,7 @@ test('administrator can inspect dashboard, models, errors and audit logs', async
   await expect(page.getByText('生成来源')).toBeVisible()
   await expect(page.getByRole('heading', { name: '输出提示词' })).toBeVisible()
   await page.getByRole('button', { name: '关闭' }).click()
-  const headers = {
-    ...agentTestHeaders(runId),
-    Authorization: `Bearer ${(await (await login).json()).accessToken}`,
-  }
+  const headers = { ...attribution, Authorization: `Bearer ${accessToken}` }
   const missing = await page.request.get(`/api/admin/api-errors/missing-${runId}`, { headers })
   expect(missing.status()).toBe(404)
   const { errorCode } = await missing.json()
@@ -156,22 +172,29 @@ test('content administrator only sees and operates content configuration', async
   request,
 }) => {
   const adminLogin = await request.post('/api/auth/login', {
+    headers: attribution,
     data: { username, password },
   })
-  const adminHeaders = { Authorization: `Bearer ${(await adminLogin.json()).accessToken}` }
-  const assUsername = `ass-admin-${Date.now()}`
-  const assPassword = 'secure-pass-123'
-  const assChangedPassword = 'secure-pass-456'
+  expect(adminLogin.ok()).toBeTruthy()
+  const adminHeaders = {
+    ...attribution,
+    Authorization: `Bearer ${(await adminLogin.json()).accessToken}`,
+  }
+  const assUsername = process.env.REMOTE_E2E_CONTENT_USERNAME || `ass-admin-${Date.now()}`
+  const assPassword = randomBytes(20).toString('hex')
+  const assChangedPassword = randomBytes(20).toString('hex')
   const created = await request.post('/api/admin/users', {
     headers: adminHeaders,
     data: { username: assUsername, password: assPassword },
   })
+  expect(created.status()).toBe(201)
   const assUser = await created.json()
-  await request.put(`/api/admin/users/${assUser.id}/admin-role`, {
-    headers: adminHeaders,
-    data: { admin_role_code: 'ass_admin' },
-  })
   try {
+    const assigned = await request.put(`/api/admin/users/${assUser.id}/admin-role`, {
+      headers: adminHeaders,
+      data: { admin_role_code: 'ass_admin' },
+    })
+    expect(assigned.ok()).toBeTruthy()
     await page.goto('/login')
     await page.getByLabel('用户名').fill(assUsername)
     await page.getByLabel('密码').fill(assPassword)
@@ -197,11 +220,19 @@ test('content administrator only sees and operates content configuration', async
     await expect(adminPage.getByRole('button', { name: '用户' })).toHaveCount(0)
     await expect(adminPage.getByRole('button', { name: '新增歌曲' })).toBeVisible()
     const assLogin = await request.post('/api/auth/login', {
+      headers: attribution,
       data: { username: assUsername, password: assChangedPassword },
     })
-    const assHeaders = { Authorization: `Bearer ${(await assLogin.json()).accessToken}` }
+    expect(assLogin.ok()).toBeTruthy()
+    const assHeaders = {
+      ...attribution,
+      Authorization: `Bearer ${(await assLogin.json()).accessToken}`,
+    }
     expect((await request.get('/api/admin/dashboard', { headers: assHeaders })).status()).toBe(403)
   } finally {
-    await request.delete(`/api/admin/users/${assUser.id}`, { headers: adminHeaders })
+    const deleted = await request.delete(`/api/admin/users/${assUser.id}`, {
+      headers: adminHeaders,
+    })
+    expect(deleted.ok()).toBeTruthy()
   }
 })
